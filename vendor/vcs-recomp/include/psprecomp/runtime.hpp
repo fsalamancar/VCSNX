@@ -243,6 +243,24 @@ public:
                                  RecompiledEntryFunction entry_function = nullptr);
     [[nodiscard]] std::uint64_t dispatch_work_count() const noexcept { return dispatch_work_count_; }
 
+    // VCSNX (fps stage 3): the Mac comparison build runs one outer dispatch through the classic and the fast code
+    // from the same state. These save and restore what a translated unit can change in Runtime, and find the unit
+    // the dispatcher would run (null for a poisoned unit).
+    struct ChainState {
+        std::uint32_t chain_depth{};
+        bool chain_context_invalidated{};
+        std::uint64_t dispatches_since_import{};
+        std::uint64_t chained_dispatches{};
+        std::uint64_t dispatch_work_count{};
+        bool stopped{};
+        std::string stop_reason;
+    };
+    [[nodiscard]] ChainState chain_state() const;
+    void restore_chain_state(const ChainState &state);
+    [[nodiscard]] RecompiledFunction generated_unit_for(std::uint32_t address) const noexcept {
+        return lookup_generated_unit(address);
+    }
+
     AllegrexContext &cpu() noexcept;
     const AllegrexContext &cpu() const noexcept;
 
@@ -319,7 +337,9 @@ private:
     std::uint64_t dispatch_work_count_{};
     std::unordered_map<std::string, HleLibrary,
                        TransparentStringHash, std::equal_to<>> hle_;
-    std::unordered_map<std::uint32_t, NativeFastPath> native_fast_paths_;
+    // VCSNX (2026-10-17): a handful of entries; a linear scan beat the unordered_map probe, which took a fifth of a
+    // hot collision loop in the Mac per-function profile.
+    std::vector<std::pair<std::uint32_t, NativeFastPath>> native_fast_paths_;
     std::vector<const HleFunction *> import_bindings_;
     std::filesystem::path game_root_;
     bool stopped_{};

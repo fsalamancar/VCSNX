@@ -1,4 +1,4 @@
-VCSNX Builder 0.3.0 — GTA: Vice City Stories para Nintendo Switch / for Nintendo Switch
+VCSNX Builder 0.4.0 — GTA: Vice City Stories para Nintendo Switch / for Nintendo Switch
 
 ESPAÑOL
 VCSNX son dos archivos en sdmc:/switch/vcsnx/: vcsnx.nro (del release, ya está en kit\) y vcs_game.so,

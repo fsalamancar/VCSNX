@@ -82,6 +82,16 @@ std::uint32_t ge_gpu_backend_owned_framebuffer() noexcept { return 0u; }
 std::uint32_t ge_gpu_backend_display_framebuffer() noexcept { return 0u; }
 std::uint32_t ge_gpu_backend_last_winner_target() noexcept { return 0u; }
 std::span<const std::byte> ge_gpu_backend_game_frame_rgba() noexcept { return {}; }
+#if defined(VCSNX)
+GeGpuSmallFrame ge_gpu_backend_reflection_source() noexcept { return {}; }
+GeGpuFrameLease ge_gpu_backend_lease_frame() noexcept { return {}; }
+void ge_gpu_backend_release_frame(int) noexcept {}
+void ge_gpu_backend_wait_for_render_room() noexcept {}
+bool ge_gpu_backend_hand_over_frame(std::uint64_t vblank) noexcept { return ge_gpu_backend_finish_color_frame(vblank); }
+void ge_gpu_backend_set_present_source(float, float, float, float) noexcept {}
+void ge_gpu_backend_set_present_paused(bool) noexcept {}
+void ge_gpu_backend_release_native_window() noexcept {}
+#endif
 bool ge_gpu_backend_copy_offscreen_rgba(std::span<std::byte>) noexcept { return false; }
 void ge_gpu_backend_mark_window_presented() noexcept {}
 GeGpuBackendReport ge_gpu_backend_report() {

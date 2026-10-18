@@ -1,6 +1,8 @@
 #pragma once
 #include <cstdint>
 #include <span>
+#include <utility>
+#include <vector>
 
 namespace vcsnx {
 
@@ -19,6 +21,7 @@ struct HostFrameView {
     const std::uint8_t *rgba{};
     std::uint32_t width{}, height{};
     float logical_width{}, logical_height{};
+    bool prefiltered{};  // shrunk on the GPU (reflection_source_levels): every pixel already an average
 };
 
 // One through-mode sprite: the texture rectangle (u0, v0)-(u1, v1) onto the target rectangle
@@ -35,6 +38,18 @@ struct ReflectionTarget {
     std::uint32_t format{};  // GE framebuffer format: 0 RGB565
     int clip_x1{}, clip_y1{};  // scissor's bottom-right corner, inclusive
 };
+
+// The sizes the GPU halves the frame through for the map's source (ge_gpu_backend_vulkan.cpp), each a linear blit
+// of the one before, until it is at most kReflectionSourceWidth wide: sampling the full readback cost the GE worker
+// ~2.5 ms a frame in cache misses on the Switch (2026-10-14). Empty when the frame is small enough already.
+inline constexpr std::uint32_t kReflectionSourceWidth = 320u;
+[[nodiscard]] std::vector<std::pair<std::uint32_t, std::uint32_t>> reflection_source_levels(std::uint32_t width,
+                                                                                           std::uint32_t height);
+
+// Samples per axis for a target pixel covering `span` pixels of the source, 1 to 4: one per pixel, as a single
+// sample shimmered as the camera moved; on a prefiltered source one per two pixels, which cost as much as the full
+// frame at four (Mac, 2026-10-14) for no visible difference.
+[[nodiscard]] int reflection_samples(float span, bool prefiltered) noexcept;
 
 // Draws the sprites into the target, each target pixel the average of the frame it covers (black without a
 // frame). False, writing nothing, for a format other than RGB565.

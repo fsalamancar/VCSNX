@@ -47,6 +47,9 @@ int main() {
         {"GE worker owns core 2", [] {
              // Shared with raster helper 1 when PSPRECOMP_RASTER_THREADS > 1 (the Vulkan default is 1).
              require(vcsnx::core_for_thread(ThreadRole::GeWorker, 0u) == 2, "GE worker core");
+             // The render thread finishes frames beside the main thread, which sleeps 88% of the time (Switch profile,
+             // 2026-10-14), not beside the game thread or the GE worker.
+             require(vcsnx::core_for_thread(ThreadRole::Render, 0u) == 0, "render thread core");
          }},
         {"pinned thread can be moved and joined like std::thread", [] {
              std::atomic<int> value{0};

@@ -22,6 +22,10 @@ layout(push_constant) uniform PushConstants {
 #endif
 
 layout(set = 0, binding = 0) uniform sampler2D source_texture;
+#ifdef VCS_DISCARD_CHECK
+// VCSNX_DISCARD_CHECK=1: draws classified "without discard" count here each pixel that would have failed the test.
+layout(set = 1, binding = 0) buffer DiscardCheck { uint failed; } discard_check;
+#endif
 
 layout(location = 0) in vec4 v_color;
 layout(location = 1) in vec2 v_uv;
@@ -180,7 +184,13 @@ void main() {
     if (alpha_control.x != 0u) {
         uint a = uint(floor(clamp(color.a, 0.0, 1.0) * 255.0 + 0.5));
         uint mask = alpha_control.w;
+        // VCS_NO_DISCARD: the variant for draws whose test can never fail; VCS_DISCARD_CHECK counts what it would
+        // have cut out (no-discard spec 2026-10-17).
+#if defined(VCS_DISCARD_CHECK)
+        if (!alpha_pass(alpha_control.y, a & mask, alpha_control.z & mask)) atomicAdd(discard_check.failed, 1u);
+#elif !defined(VCS_NO_DISCARD)
         if (!alpha_pass(alpha_control.y, a & mask, alpha_control.z & mask)) discard;
+#endif
     }
 
     out_color = quantize_framebuffer(color, pc.framebuffer_format);

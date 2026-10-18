@@ -4,6 +4,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/vcsnx_splash.cmake")
 
 set(VCSNX_PLATFORM_SOURCES
     "${VCSNX_PLATFORM_DIR}/cpu_clock.cpp"
+    "${VCSNX_PLATFORM_DIR}/clock_rates.cpp"
     "${VCSNX_PLATFORM_DIR}/controls_screen.cpp"
     "${VCSNX_PLATFORM_DIR}/copy_present.cpp"
     "${VCSNX_PLATFORM_DIR}/display_window_sdl.cpp"
@@ -13,6 +14,9 @@ set(VCSNX_PLATFORM_SOURCES
     "${VCSNX_PLATFORM_DIR}/hd_movies.cpp"
     "${VCSNX_PLATFORM_DIR}/hud_diag.cpp"
     "${VCSNX_PLATFORM_DIR}/loading_screen.cpp"
+    "${VCSNX_PLATFORM_DIR}/loading_frame.cpp"
+    "${VCSNX_PLATFORM_DIR}/pad_script.cpp"
+    "${VCSNX_PLATFORM_DIR}/thread_profiler.cpp"
     "${VCSNX_PLATFORM_DIR}/hud_scale.cpp"
     "${VCSNX_PLATFORM_DIR}/hw_verify.cpp"
     "${VCSNX_PLATFORM_DIR}/main_watchdog.cpp"
@@ -20,6 +24,11 @@ set(VCSNX_PLATFORM_SOURCES
     "${VCSNX_PLATFORM_DIR}/pad_mapping.cpp"
     "${VCSNX_PLATFORM_DIR}/log_files.cpp"
     "${VCSNX_PLATFORM_DIR}/memory_watch.cpp"
+    "${VCSNX_PLATFORM_DIR}/native_check.cpp"
+    "${VCSNX_PLATFORM_DIR}/world_mesh.cpp"
+    "${VCSNX_PLATFORM_DIR}/bloom_model.cpp"
+    "${VCSNX_PLATFORM_DIR}/alpha_bound.cpp"
+    "${VCSNX_PLATFORM_DIR}/no_discard_stats.cpp"
     "${VCSNX_PLATFORM_DIR}/perf_log.cpp"
     "${VCSNX_PLATFORM_DIR}/platform.cpp"
     "${VCSNX_PLATFORM_DIR}/alloc_diag.cpp"
@@ -34,6 +43,8 @@ set(VCSNX_PLATFORM_SOURCES
     "${VCSNX_PLATFORM_DIR}/ge_timeline.cpp"
     "${VCSNX_PLATFORM_DIR}/guest_io.cpp"
     "${VCSNX_PLATFORM_DIR}/present_phases.cpp"
+    "${VCSNX_PLATFORM_DIR}/gpu_phases.cpp"
+    "${VCSNX_PLATFORM_DIR}/gpu_draws.cpp"
     "${VCSNX_PLATFORM_DIR}/ram_files.cpp"
     "${VCSNX_PLATFORM_DIR}/reflection_map.cpp"
     "${VCSNX_PLATFORM_DIR}/startup_rules.cpp"
@@ -206,4 +217,6 @@ if(NOT VCSNX_TARGET_SWITCH)
     vcsnx_configure_host(test_media_paths)
     target_include_directories(test_media_paths PRIVATE "${CMAKE_SOURCE_DIR}/tests")
     add_test(NAME test_media_paths COMMAND test_media_paths)
+
+    include("${CMAKE_CURRENT_LIST_DIR}/vcsnx_compare.cmake")
 endif()

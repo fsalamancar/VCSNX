@@ -42,6 +42,10 @@
 #include <windows.h>
 #endif
 
+#if defined(VCSNX_CODEGEN_COMPARE)
+namespace vcsnx { void install_codegen_compare(); }  // VCSNX: platform/switch/codegen_compare_hook.cpp
+#endif
+
 // vcs_draw_distance_patch.cpp is self-contained by design (see its own
 // header comment) and ships with no .hpp of its own.
 namespace vcs {
@@ -290,6 +294,10 @@ int main(int argc, char **argv) {
         // [DrawDistance] out of the same ini; no-ops entirely if Enabled=0.
         vcs::install_draw_distance_patch(runtime, configuration.source_path);
         vcs::install_profile(runtime, user_arena_start);
+#if defined(VCSNX_CODEGEN_COMPARE)
+        // VCSNX: after install_profile(), which leaves the pre-dispatch hook null unless a diagnostic asks for it.
+        vcsnx::install_codegen_compare();
+#endif
 
         std::string gpu_backend_error;
         if (!vcs::initialize_ge_gpu_backend(gpu_backend_error))

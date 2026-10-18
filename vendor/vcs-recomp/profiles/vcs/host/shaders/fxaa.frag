@@ -30,10 +30,6 @@ void main() {
     vec3 rgb_s = texture(scene_color, v_uv + vec2(0.0, pc.texel_size.y)).rgb;
     vec3 rgb_e = texture(scene_color, v_uv + vec2(pc.texel_size.x, 0.0)).rgb;
     vec3 rgb_w = texture(scene_color, v_uv + vec2(-pc.texel_size.x, 0.0)).rgb;
-    vec3 rgb_nw = texture(scene_color, v_uv + vec2(-pc.texel_size.x, -pc.texel_size.y)).rgb;
-    vec3 rgb_ne = texture(scene_color, v_uv + vec2(pc.texel_size.x, -pc.texel_size.y)).rgb;
-    vec3 rgb_sw = texture(scene_color, v_uv + vec2(-pc.texel_size.x, pc.texel_size.y)).rgb;
-    vec3 rgb_se = texture(scene_color, v_uv + vec2(pc.texel_size.x, pc.texel_size.y)).rgb;
 
     float luma_center = luma(rgb_center);
     float luma_n = luma(rgb_n);
@@ -53,6 +49,13 @@ void main() {
         out_color = vec4(rgb_center, 1.0);
         return;
     }
+
+    // VCSNX (2026-10-17): the diagonals are read only past the early exit, which never uses them: a flat pixel reads
+    // 5 taps instead of 9, and every output is the same.
+    vec3 rgb_nw = texture(scene_color, v_uv + vec2(-pc.texel_size.x, -pc.texel_size.y)).rgb;
+    vec3 rgb_ne = texture(scene_color, v_uv + vec2(pc.texel_size.x, -pc.texel_size.y)).rgb;
+    vec3 rgb_sw = texture(scene_color, v_uv + vec2(-pc.texel_size.x, pc.texel_size.y)).rgb;
+    vec3 rgb_se = texture(scene_color, v_uv + vec2(pc.texel_size.x, pc.texel_size.y)).rgb;
 
     float luma_nw = luma(rgb_nw);
     float luma_ne = luma(rgb_ne);

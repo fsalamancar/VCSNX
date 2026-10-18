@@ -46,8 +46,13 @@ if(VCSNX_GPU_BACKEND STREQUAL "null")
     return()
 endif()
 
-set(VCSNX_GPU_BACKEND_SOURCES "${VCSNX_PROFILE_DIR}/host/ge_gpu_backend_vulkan.cpp"
-    "${VCSNX_PROFILE_DIR}/platform/generic/vulkan_platform_stub.cpp")
+# The Switch presents through VK_NN_vi_surface (spec 2026-10-15); elsewhere the generic stub keeps the readback path.
+if(VCSNX_TARGET_SWITCH)
+    set(VCSNX_VULKAN_PLATFORM_SOURCE "${VCSNX_PLATFORM_DIR}/vulkan_platform_switch.cpp")
+else()
+    set(VCSNX_VULKAN_PLATFORM_SOURCE "${VCSNX_PROFILE_DIR}/platform/generic/vulkan_platform_stub.cpp")
+endif()
+set(VCSNX_GPU_BACKEND_SOURCES "${VCSNX_PROFILE_DIR}/host/ge_gpu_backend_vulkan.cpp" "${VCSNX_VULKAN_PLATFORM_SOURCE}")
 
 # glslc runs on the Mac for both targets, so it is searched outside the Switch sysroot.
 find_program(VCSNX_GLSLC glslc HINTS /opt/homebrew/bin NO_CMAKE_FIND_ROOT_PATH)
@@ -70,12 +75,14 @@ set(VCSNX_SHADER_DIR "${VCSNX_PROFILE_DIR}/host/shaders")
 set(VCSNX_SHADER_OUTPUT_DIR "${CMAKE_BINARY_DIR}/vcs_shaders")
 file(MAKE_DIRECTORY "${VCSNX_SHADER_OUTPUT_DIR}")
 set(VCSNX_SHADER_STEMS psp_ge psp_ge psp_ge_hw psp_ge_hw_packed0115 bloom bloom present fxaa
-    color_grade cloud_march cloud_resolve cloud_composite smaa_edge smaa_weights smaa_blend sky_palette bloom_add)
-set(VCSNX_SHADER_EXTS vert frag vert vert vert frag frag frag frag frag frag frag frag frag frag frag frag)
+    color_grade cloud_march cloud_resolve cloud_composite smaa_edge smaa_weights smaa_blend sky_palette bloom_add
+    bloom_bright bloom_horizontal bloom_vertical fxaa_reference)
+set(VCSNX_SHADER_EXTS vert frag vert vert vert frag frag frag frag frag frag frag frag frag frag frag frag frag frag frag frag)
 set(VCSNX_SHADER_SYMBOLS kPspGeVertSpv kPspGeFragSpv kPspGeHwVertSpv kPspGeHwPacked0115VertSpv
     kBloomVertSpv kBloomFragSpv kPresentFragSpv kFxaaFragSpv kColorGradeFragSpv
     kCloudMarchFragSpv kCloudResolveFragSpv kCloudCompositeFragSpv
-    kSmaaEdgeFragSpv kSmaaWeightsFragSpv kSmaaBlendFragSpv kSkyPaletteFragSpv kBloomAddFragSpv)
+    kSmaaEdgeFragSpv kSmaaWeightsFragSpv kSmaaBlendFragSpv kSkyPaletteFragSpv kBloomAddFragSpv
+    kBloomBrightFragSpv kBloomHorizontalFragSpv kBloomVerticalFragSpv kFxaaReferenceFragSpv)
 set(VCSNX_SHADER_HEADERS)
 foreach(stem ext symbol IN ZIP_LISTS VCSNX_SHADER_STEMS VCSNX_SHADER_EXTS VCSNX_SHADER_SYMBOLS)
     set(source "${VCSNX_SHADER_DIR}/${stem}.${ext}")
@@ -110,6 +117,37 @@ add_custom_command(
     COMMENT "Compiling psp_ge.frag (hardware-transform push layout) to SPIR-V"
     VERBATIM)
 list(APPEND VCSNX_SHADER_HEADERS "${header}")
+# VCSNX (docs/superpowers/specs/2026-10-17-no-discard-design.md): psp_ge.frag variants, in both push layouts.
+set(VCSNX_GE_FRAG_VARIANT_TAGS nd check)
+set(VCSNX_GE_FRAG_VARIANT_DEFINES VCS_NO_DISCARD VCS_DISCARD_CHECK)
+set(VCSNX_GE_FRAG_VARIANT_NAMES NoDiscard DiscardCheck)
+foreach(tag define name IN ZIP_LISTS VCSNX_GE_FRAG_VARIANT_TAGS VCSNX_GE_FRAG_VARIANT_DEFINES
+        VCSNX_GE_FRAG_VARIANT_NAMES)
+    foreach(hw IN ITEMS 0 1)
+        if(hw)
+            set(header "${VCSNX_SHADER_OUTPUT_DIR}/psp_ge_hw_${tag}_frag_spv.h")
+            set(symbol "kPspGeHw${name}FragSpv")
+            set(layout -DVCS_HW_PUSH_LAYOUT)
+        else()
+            set(header "${VCSNX_SHADER_OUTPUT_DIR}/psp_ge_${tag}_frag_spv.h")
+            set(symbol "kPspGe${name}FragSpv")
+            set(layout)
+        endif()
+        add_custom_command(
+            OUTPUT "${header}"
+            COMMAND "${VCSNX_GLSLC}" -O -mfmt=c --target-env=vulkan1.1 -D${define} ${layout}
+                    -I "${VCSNX_SHADER_DIR}" -o "${header}.inc" "${VCSNX_SHADER_DIR}/psp_ge.frag"
+            COMMAND ${CMAKE_COMMAND} -E echo "#pragma once" > "${header}"
+            COMMAND ${CMAKE_COMMAND} -E echo "#include <cstdint>" >> "${header}"
+            COMMAND ${CMAKE_COMMAND} -E echo "static const std::uint32_t ${symbol}[] =" >> "${header}"
+            COMMAND ${CMAKE_COMMAND} -E cat "${header}.inc" >> "${header}"
+            COMMAND ${CMAKE_COMMAND} -E echo ";" >> "${header}"
+            DEPENDS "${VCSNX_SHADER_DIR}/psp_ge.frag" "${VCSNX_SHADER_DIR}/SMAA.h"
+            COMMENT "Compiling psp_ge.frag (${define}, layout ${hw}) to SPIR-V"
+            VERBATIM)
+        list(APPEND VCSNX_SHADER_HEADERS "${header}")
+    endforeach()
+endforeach()
 add_custom_target(vcsnx_ge_shaders DEPENDS ${VCSNX_SHADER_HEADERS})
 
 # Every target compiled with VCSNX_GPU_BACKEND_SOURCES calls this.

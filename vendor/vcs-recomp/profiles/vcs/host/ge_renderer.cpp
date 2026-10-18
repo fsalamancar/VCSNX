@@ -4272,13 +4272,20 @@ bool vcsnx_draw_reflection_map(psprecomp::GuestMemory &memory, const std::array<
         memory.raw_pointer(framebuffer_address(commands), static_cast<std::size_t>(stride) * rows * 2u);
     if (pixels == nullptr) return false;
     vcsnx::HostFrameView frame{};
-    const std::span<const std::byte> rgba = ge_gpu_backend_game_frame_rgba();
-    const GeGpuBackendReport report = ge_gpu_backend_report();
-    if (report.offscreen_width != 0u && report.offscreen_height != 0u &&
-        rgba.size() >= static_cast<std::size_t>(report.offscreen_width) * report.offscreen_height * 4u) {
-        const auto [logical_width, logical_height] = vcsnx::hw_verify_frame_extent();
-        frame = {reinterpret_cast<const std::uint8_t *>(rgba.data()), report.offscreen_width,
-                 report.offscreen_height, logical_width, logical_height};
+    const auto [logical_width, logical_height] = vcsnx::hw_verify_frame_extent();
+    // The frame halved on the GPU (reflection_map.hpp reflection_source_levels): the full readback cost ~2.5 ms a
+    // frame in cache misses on the Switch.
+    if (const GeGpuSmallFrame small = ge_gpu_backend_reflection_source();
+        small.width != 0u && small.rgba.size() >= static_cast<std::size_t>(small.width) * small.height * 4u) {
+        frame = {reinterpret_cast<const std::uint8_t *>(small.rgba.data()), small.width, small.height, logical_width,
+                 logical_height, true};
+    } else {
+        const std::span<const std::byte> rgba = ge_gpu_backend_game_frame_rgba();
+        const GeGpuBackendReport report = ge_gpu_backend_report();
+        if (report.offscreen_width != 0u && report.offscreen_height != 0u &&
+            rgba.size() >= static_cast<std::size_t>(report.offscreen_width) * report.offscreen_height * 4u)
+            frame = {reinterpret_cast<const std::uint8_t *>(rgba.data()), report.offscreen_width,
+                     report.offscreen_height, logical_width, logical_height};
     }
     return vcsnx::draw_reflection_sprites(std::span<const vcsnx::ReflectionSprite>(sprites.data(), count / 2u),
                                           frame, {pixels, stride, rows, data24(commands[0xD2u]) & 3u, clip_x1, clip_y1});

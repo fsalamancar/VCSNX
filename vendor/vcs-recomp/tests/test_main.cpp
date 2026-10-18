@@ -799,11 +799,37 @@ static std::vector<std::uint8_t> make_relocation_test_prx() {
     return bytes;
 }
 
+static void native_path_a(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.gpr[2] = 0xAu; }
+static void native_path_b(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.gpr[2] = 0xBu; }
+static void generated_for_native(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.gpr[2] = 0xCu; }
+
+// VCSNX (2026-10-17): native fast paths by address; an address without one runs its generated function.
+static void test_native_fast_path_dispatch() {
+    psprecomp::Runtime runtime;
+    runtime.register_function(0x08804200u, &generated_for_native, "recomp_unit_native_target");
+    runtime.register_native_fast_path(0x08804100u, &native_path_a);
+    runtime.register_native_fast_path(0x08804200u, &native_path_b);
+    psprecomp::AllegrexContext ctx{};
+    const auto call = [&](std::uint32_t address) {
+        ctx.pc = address;
+        ctx.gpr[2] = 0u;
+        runtime.invoke_native_fast_path(address, ctx);
+        return ctx.gpr[2];
+    };
+    require(call(0x08804100u) == 0xAu, "first native path");
+    require(call(0x08804200u) == 0xBu, "second native path");
+    runtime.register_native_fast_path(0x08804200u, nullptr);
+    require(call(0x08804200u) == 0xCu, "a removed native path runs the generated function");
+    runtime.register_native_fast_path(0x08804100u, &native_path_b);
+    require(call(0x08804100u) == 0xBu, "registering again replaces the native path");
+}
+
 int main() {
     try {
         test_import_return_context_guard();
         test_chained_call_context_guard();
         test_nested_direct_chain_context_guard();
+        test_native_fast_path_dispatch();
 
         psprecomp::GuestMemory mem;
         mem.store32(0x08800000u, 0x12345678u);

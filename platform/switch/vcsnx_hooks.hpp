@@ -3,6 +3,7 @@
 // Vendor code reaches these only under #if defined(VCSNX).
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <string>
 
@@ -21,6 +22,7 @@ enum class ThreadRole {
     Guest,        // the PSP interpreter thread started by main.cpp
     RasterWorker, // ge_renderer.cpp RowWorkerPool helpers; index runs 1..N-1
     GeWorker,     // vcs_profile.cpp's asynchronous GE display-list worker (PSPRECOMP_GE_ASYNC)
+    Render,       // ge_gpu_backend_vulkan.cpp's render thread: finishes the frames the game thread hands over
 };
 
 // Core a thread should run on. A Switch application owns cores 0-2: core 0 keeps the main
@@ -82,3 +84,9 @@ public:
 [[nodiscard]] PinnedThread start_ge_worker(std::function<void()> body);
 
 } // namespace vcsnx
+
+namespace vcs {
+// The vblank thread: the frame the GPU just finished goes to the window without the game thread copying it (the
+// backend's readback ring, platform/switch/readback_ring.hpp); the main thread uploads it from the GPU's buffer.
+void display_window_present_gpu_frame(std::uint32_t width, std::uint32_t height);
+} // namespace vcs

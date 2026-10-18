@@ -328,6 +328,22 @@ bool Runtime::invoke_chained_unit(AllegrexContext &ctx, std::uint32_t unit_index
     return account_dispatch_work(ctx, true);
 }
 
+// VCSNX (fps stage 3): platform/switch/codegen_compare_hook.cpp.
+Runtime::ChainState Runtime::chain_state() const {
+    return ChainState{chain_depth_, chain_context_invalidated_, dispatches_since_import_, chained_dispatches_,
+                      dispatch_work_count_, stopped_, stop_reason_};
+}
+
+void Runtime::restore_chain_state(const ChainState &state) {
+    chain_depth_ = state.chain_depth;
+    chain_context_invalidated_ = state.chain_context_invalidated;
+    dispatches_since_import_ = state.dispatches_since_import;
+    chained_dispatches_ = state.chained_dispatches;
+    dispatch_work_count_ = state.dispatch_work_count;
+    stopped_ = state.stopped;
+    stop_reason_ = state.stop_reason;
+}
+
 void Runtime::register_generated_unit(std::uint32_t unit_index,
                                       std::uint32_t unit_address,
                                       std::uint32_t unit_span,
@@ -1110,11 +1126,14 @@ void Runtime::arithmetic_overflow(std::uint32_t pc, std::uint32_t instruction) {
 
 void Runtime::register_native_fast_path(std::uint32_t address, NativeFastPath function) {
     const std::uint32_t canonical_address = memory_.canonical(address);
+    const auto found = std::find_if(native_fast_paths_.begin(), native_fast_paths_.end(),
+                                    [canonical_address](const auto &entry) { return entry.first == canonical_address; });
     if (!function) {
-        native_fast_paths_.erase(canonical_address);
+        if (found != native_fast_paths_.end()) native_fast_paths_.erase(found);
         return;
     }
-    native_fast_paths_[canonical_address] = std::move(function);
+    if (found != native_fast_paths_.end()) found->second = function;
+    else native_fast_paths_.emplace_back(canonical_address, function);
 }
 
 void Runtime::invoke_native_fast_path(std::uint32_t address, AllegrexContext &ctx) {
@@ -1137,9 +1156,9 @@ void Runtime::invoke_native_fast_path(std::uint32_t address, AllegrexContext &ct
         return;
     }
 
-    const auto fast = native_fast_paths_.find(canonical_address);
-    if (fast != native_fast_paths_.end()) {
-        fast->second(*this, ctx);
+    for (const auto &[entry_address, fast] : native_fast_paths_) {
+        if (entry_address != canonical_address) continue;
+        fast(*this, ctx);
         ctx.gpr[0] = 0u;
         return;
     }

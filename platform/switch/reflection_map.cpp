@@ -10,9 +10,7 @@ namespace {
 constexpr std::uint32_t kFormat565 = 0u;
 constexpr std::uint32_t kSprites = 6u;
 constexpr std::uint32_t kSmallTargetStride = 64u;
-// Samples per axis averaged into one target pixel: a pixel of the map covers about 5 x 5 pixels of the
-// 512 x 320 frame (13 x 11 of a 1280 x 720 one), and a single sample shimmered as the camera moved.
-constexpr int kSamples = 4;
+constexpr int kMaxSamples = 4;
 
 struct Rgb {
     unsigned r, g, b;
@@ -24,12 +22,14 @@ Rgb average(const HostFrameView &frame, float u0, float v0, float u1, float v1) 
         return {0u, 0u, 0u};
     const float to_x = static_cast<float>(frame.width) / frame.logical_width;
     const float to_y = static_cast<float>(frame.height) / frame.logical_height;
+    const int samples_x = reflection_samples(std::fabs(u1 - u0) * to_x, frame.prefiltered);
+    const int samples_y = reflection_samples(std::fabs(v1 - v0) * to_y, frame.prefiltered);
     unsigned r = 0u, g = 0u, b = 0u;
-    for (int j = 0; j < kSamples; ++j) {
-        const float v = v0 + (v1 - v0) * (static_cast<float>(j) + 0.5f) / kSamples;
+    for (int j = 0; j < samples_y; ++j) {
+        const float v = v0 + (v1 - v0) * (static_cast<float>(j) + 0.5f) / static_cast<float>(samples_y);
         const auto y = static_cast<std::uint32_t>(std::clamp(v * to_y, 0.0f, static_cast<float>(frame.height - 1u)));
-        for (int i = 0; i < kSamples; ++i) {
-            const float u = u0 + (u1 - u0) * (static_cast<float>(i) + 0.5f) / kSamples;
+        for (int i = 0; i < samples_x; ++i) {
+            const float u = u0 + (u1 - u0) * (static_cast<float>(i) + 0.5f) / static_cast<float>(samples_x);
             const auto x = static_cast<std::uint32_t>(std::clamp(u * to_x, 0.0f, static_cast<float>(frame.width - 1u)));
             const std::uint8_t *p = frame.rgba + (static_cast<std::size_t>(y) * frame.width + x) * 4u;
             r += p[0];
@@ -37,7 +37,7 @@ Rgb average(const HostFrameView &frame, float u0, float v0, float u1, float v1) 
             b += p[2];
         }
     }
-    constexpr unsigned count = kSamples * kSamples;
+    const auto count = static_cast<unsigned>(samples_x * samples_y);
     return {r / count, g / count, b / count};
 }
 
@@ -68,6 +68,22 @@ void draw_sprite(const ReflectionSprite &sprite, const HostFrameView &frame, con
 }
 
 } // namespace
+
+int reflection_samples(float span, bool prefiltered) noexcept {
+    if (!(span > 0.0f)) return 1;
+    return std::clamp(static_cast<int>(std::ceil(prefiltered ? span / 2.0f : span)), 1, kMaxSamples);
+}
+
+std::vector<std::pair<std::uint32_t, std::uint32_t>> reflection_source_levels(std::uint32_t width,
+                                                                              std::uint32_t height) {
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> levels;
+    while (width > kReflectionSourceWidth && height > 1u) {
+        width /= 2u;
+        height /= 2u;
+        levels.emplace_back(width, height);
+    }
+    return levels;
+}
 
 bool draw_reflection_sprites(std::span<const ReflectionSprite> sprites, const HostFrameView &frame,
                              const ReflectionTarget &target) noexcept {

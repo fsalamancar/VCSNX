@@ -53,6 +53,7 @@
 #include "ge_slow_log.hpp"
 #include "ge_timeline.hpp"
 #include "gpu_frame_hold.hpp"
+#include "native_present.hpp"
 #include "guest_io.hpp"
 #include "hd_movies.hpp"
 #include "hd_preload.hpp"
@@ -7664,6 +7665,10 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
         // present sequence and that worker both call into backend state --
         // a single in-flight command buffer/fence and unsynchronized
         // pipeline/texture caches -- with nothing else protecting it.
+#if defined(VCSNX)
+        // VCSNX: room for this vblank's frame on the render thread's queue, before the lock it needs.
+        ge_gpu_backend_wait_for_render_room();
+#endif
         ge_gpu_backend_lock();
         VCSNX_GE_TL('k');
         ge_gpu_backend_set_display_framebuffer(display_state.frame_buffer);
@@ -7765,7 +7770,12 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
         const auto present_entry = frame_time_diag_enabled()
             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         VCSNX_GE_TL('F');
+#if defined(VCSNX)
+        // VCSNX: the frame goes to the render thread (VCSNX_RENDER_THREAD=0 finishes it here); true when one came back.
+        const bool gpu_frame_ready = ge_gpu_backend_hand_over_frame(display_vblank_index);
+#else
         const bool gpu_frame_ready = ge_gpu_backend_finish_color_frame(display_vblank_index);
+#endif
         VCSNX_GE_TL('f', gpu_frame_ready ? 1u : 0u);
 #if defined(VCSNX)
         // VCSNX: frames without the loading artwork take VCSNX's loading screen down (platform/switch/loading_screen.hpp).
@@ -7787,8 +7797,22 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
 #if defined(VCSNX)
         // VCSNX: vblanks with display lists still in flight on the GE worker are not idle; a
         // Switch frame takes 3-8 vblanks there (platform/switch/gpu_frame_hold.hpp).
+        // VCSNX: and RAM only has something new to show when the displayed guest framebuffer changed since the last
+        // GPU frame shown with it on display (a video); the pause menu's clear-only vblanks left it unchanged and
+        // flashed black (platform/switch/gpu_frame_hold.hpp, 2026-10-18).
+        static vcsnx::GuestFrameWatch guest_frame_watch;
+        const std::uint32_t guest_bpp = displayed.pixel_format == 3u ? 4u : 2u;
+        const std::size_t guest_bytes = static_cast<std::size_t>(displayed.stride) * guest_bpp * displayed.height;
+        const std::uint8_t *guest_pixels =
+            guest_bytes != 0u ? std::as_const(rt.memory()).raw_pointer(displayed.address, guest_bytes) : nullptr;
+        const std::uint64_t guest_signature = guest_pixels == nullptr ? 0u :
+            vcsnx::guest_frame_signature(std::span<const std::uint8_t>(guest_pixels, guest_bytes), displayed.width,
+                                         displayed.height, displayed.stride, guest_bpp);
+        if (gpu_frame_ready) guest_frame_watch.note_gpu_frame(displayed.address, guest_signature);
+        const bool guest_frame_changed =
+            guest_signature == 0u || guest_frame_watch.changed(displayed.address, guest_signature);
         vcsnx::step_gpu_frame_hold(holding_gpu_frame, vblanks_since_gpu_frame, gpu_frame_ready,
-                                   ge_async.outstanding.load(std::memory_order_acquire) != 0u);
+                                   ge_async.outstanding.load(std::memory_order_acquire) != 0u, guest_frame_changed);
 #else
         if (gpu_frame_ready) {
             holding_gpu_frame = true;
@@ -7798,6 +7822,13 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
         }
 #endif
         bool presented_gpu_frame = false;
+#if defined(VCSNX)
+        // VCSNX: the backend presents its own frames (native present, spec 2026-10-15); a vblank without a new one
+        // keeps it on screen while it is held, then the guest's own frame (videos) is shown.
+        if (vcsnx::gpu_frame_shown(ge_gpu_backend_owns_window(), gpu_frame_ready, holding_gpu_frame)) {
+            presented_gpu_frame = true;
+        } else
+#endif
         if (ge_gpu_backend_presents_directly()) {
             // The backend blitted straight into the swapchain. Dropped vblanks
             // simply leave the previous image on screen, which is the hold
@@ -7817,7 +7848,12 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             const bool publish = !rgba.empty();
 #endif
             if (publish) {
+#if defined(VCSNX)
+                // VCSNX: leased from the backend's readback ring, uploaded on the main thread: no copy here.
+                display_window_present_gpu_frame(gpu.offscreen_width, gpu.offscreen_height);
+#else
                 display_window_present_rgba(rgba, gpu.offscreen_width, gpu.offscreen_height);
+#endif
                 ge_gpu_backend_mark_window_presented();
                 presented_gpu_frame = true;
             }

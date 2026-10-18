@@ -85,6 +85,14 @@ GuestMemory::GuestMemory(std::uint32_t size_bytes)
 std::uint32_t GuestMemory::size() const noexcept { return static_cast<std::uint32_t>(bytes_.size()); }
 std::uint32_t GuestMemory::vram_size() const noexcept { return static_cast<std::uint32_t>(vram_.size()); }
 
+// VCSNX (fps stage 3): platform/switch/codegen_compare_hook.cpp.
+void GuestMemory::save_ram(std::vector<std::uint8_t> &ram) const { ram.assign(bytes_.begin(), bytes_.end()); }
+
+void GuestMemory::restore_ram(const std::vector<std::uint8_t> &ram) {
+    if (ram.size() != bytes_.size()) throw Error("restore_ram: size mismatch");
+    std::copy(ram.begin(), ram.end(), bytes_.begin());
+}
+
 bool GuestMemory::is_vram_window(std::uint32_t canonical_address) const noexcept {
     return canonical_address >= kVramPhysicalBase &&
            canonical_address < kVramPhysicalBase + kVramAddressSpan;

@@ -41,6 +41,13 @@ public:
 
     [[nodiscard]] std::uint32_t size() const noexcept;
     [[nodiscard]] std::uint32_t vram_size() const noexcept;
+    // VCSNX (fps stage 3): the Mac comparison build runs one dispatch twice from the same RAM. Restoring writes into
+    // the same buffer, so AotFastView's cached pointers stay valid. VRAM is not copied: the GE worker writes it at
+    // the same time.
+    void save_ram(std::vector<std::uint8_t> &ram) const;
+    void restore_ram(const std::vector<std::uint8_t> &ram);
+    [[nodiscard]] std::span<const std::uint8_t> ram_contents() const noexcept { return bytes_; }
+    [[nodiscard]] std::span<const std::uint8_t> vram_contents() const noexcept { return vram_; }
     // Allegrex uses cached/uncached MIPS aliases; this maps addresses such as
     // 0x44000000 and 0x88000000 to the physical VRAM/RAM windows.
     //

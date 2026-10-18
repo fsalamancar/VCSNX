@@ -666,6 +666,45 @@ void ge_gpu_backend_set_display_framebuffer(std::uint32_t address) noexcept;
 // buffer on every vblank.
 [[nodiscard]] std::span<const std::byte> ge_gpu_backend_game_frame_rgba() noexcept;
 
+#if defined(VCSNX)
+// VCSNX: the last frame the GPU drew, halved on the GPU to at most 320 pixels wide for the car reflection map
+// (platform/switch/reflection_map.hpp reflection_source_levels): RGBA8, `width` x `height`. Empty before the first
+// frame or where the GPU cannot blit. Valid until the next finished frame, as the readback.
+struct GeGpuSmallFrame {
+    std::span<const std::byte> rgba;
+    std::uint32_t width{};
+    std::uint32_t height{};
+};
+[[nodiscard]] GeGpuSmallFrame ge_gpu_backend_reflection_source() noexcept;
+
+// VCSNX: the last finished frame's readback, kept from the GPU until ge_gpu_backend_release_frame(slot), so the window
+// uploads it on the main thread and the game thread does not copy it (platform/switch/readback_ring.hpp). Empty (slot
+// -1) before the first frame or without the ring; then ge_gpu_backend_game_frame_rgba() is the frame.
+struct GeGpuFrameLease {
+    const std::byte *rgba{};
+    std::size_t bytes{};
+    int slot{-1};
+};
+[[nodiscard]] GeGpuFrameLease ge_gpu_backend_lease_frame() noexcept;
+void ge_gpu_backend_release_frame(int slot) noexcept;
+
+// VCSNX: the render thread (platform/switch/render_queue.hpp). The vblank thread calls
+// ge_gpu_backend_wait_for_render_room() before it takes the backend's lock, then, under it,
+// ge_gpu_backend_hand_over_frame(vblank) instead of ge_gpu_backend_finish_color_frame(): the frame goes to the render
+// thread, which finishes it on core 0; true when a frame came back from the GPU since the last call. With
+// VCSNX_RENDER_THREAD=0 they finish the frame on the calling thread, as before.
+void ge_gpu_backend_wait_for_render_room() noexcept;
+[[nodiscard]] bool ge_gpu_backend_hand_over_frame(std::uint64_t vblank) noexcept;
+
+// VCSNX: presenting through Vulkan on the Switch (spec 2026-10-15). The part of the frame the next presentation shows,
+// as a UV offset and scale ((0, 0, 1, 1) is all of it; the menus' part: platform/switch/present_source.hpp), and
+// whether the game's frames are paused (while VCSNX's loading screen is up).
+void ge_gpu_backend_set_present_source(float u, float v, float scale_u, float scale_v) noexcept;
+void ge_gpu_backend_set_present_paused(bool paused) noexcept;
+// VCSNX: lets the window go (swapchain and surface), so SDL can take it back when Vulkan lost it.
+void ge_gpu_backend_release_native_window() noexcept;
+#endif
+
 // Copies the cached 64x64 RGBA8 offscreen self-test result. This is intended
 // for validation/proof tooling; game output still comes from the software GE.
 [[nodiscard]] bool ge_gpu_backend_copy_offscreen_rgba(

@@ -43,11 +43,25 @@
 #include "psp_ge_frag_spv.h"
 #if defined(VCSNX)
 #include "psp_ge_hw_frag_spv.h" // psp_ge.frag with -DVCS_HW_PUSH_LAYOUT
+#include "psp_ge_nd_frag_spv.h"     // psp_ge.frag with -DVCS_NO_DISCARD
+#include "psp_ge_hw_nd_frag_spv.h"  // and -DVCS_HW_PUSH_LAYOUT
+#include "psp_ge_check_frag_spv.h"     // psp_ge.frag with -DVCS_DISCARD_CHECK
+#include "psp_ge_hw_check_frag_spv.h"  // and -DVCS_HW_PUSH_LAYOUT
 #include "copy_present.hpp"
 #include "bucket_recycler.hpp"
 #include "frame_budget.hpp"
 #include "ge_slow_log.hpp"
 #include "present_phases.hpp"
+#include "gpu_phases.hpp"
+#include "alpha_bound.hpp"
+#include "no_discard_stats.hpp"
+#include "vram_texture.hpp"
+#include "gpu_draws.hpp"
+#include "delayed_release.hpp"
+#include "readback_ring.hpp"
+#include "render_queue.hpp"
+#include "vcsnx_hooks.hpp"
+#include "reflection_map.hpp"
 #include "range_allocator.hpp"
 #endif
 #include "psp_ge_hw_vert_spv.h"
@@ -56,6 +70,11 @@
 #include "bloom_frag_spv.h"
 #if defined(VCSNX)
 #include "bloom_add_frag_spv.h"
+#include "bloom_bright_frag_spv.h"
+#include "bloom_horizontal_frag_spv.h"
+#include "bloom_vertical_frag_spv.h"
+#include "fxaa_reference_frag_spv.h"
+#include "bloom_model.hpp"
 #endif
 #include "present_frag_spv.h"
 #include "fxaa_frag_spv.h"
@@ -98,6 +117,27 @@ namespace vcs {
 namespace {
 
 constexpr VkFormat kColorFormat = VK_FORMAT_R8G8B8A8_UNORM;
+// A post pass that samples an image a render pass has just written (the scene, the glow's add, FXAA): the barrier
+// must wait for their color writes, not only for transfers (with VCSNX it chains with kPassOutputRead below).
+// VCSNX_POST_COMPARE caught the glow reading a scene not finished yet (2026-10-17).
+#if defined(VCSNX)
+constexpr VkAccessFlags kAfterAttachmentAccess = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+constexpr VkPipelineStageFlags kAfterAttachmentStages =
+    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+#else
+constexpr VkAccessFlags kAfterAttachmentAccess = VK_ACCESS_TRANSFER_READ_BIT;
+constexpr VkPipelineStageFlags kAfterAttachmentStages = VK_PIPELINE_STAGE_TRANSFER_BIT;
+#endif
+#if defined(VCSNX)
+// What every post render pass (the scene, the glow passes, the add, FXAA, SMAA, grading) declares for whatever reads
+// its output next, a shader or a copy. Without it the implicit dependency ends at BOTTOM_OF_PIPE, so no later barrier
+// chains with the pass's final layout transition: sync validation flagged the copies of the FXAA images and of the
+// final frame (2026-10-17).
+constexpr VkSubpassDependency kPassOutputRead{
+    0u, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT, 0u};
+#endif
 
 // Picks the highest-precision depth format the device actually supports for
 // an optimal-tiling depth attachment, matching what ge_gpu_backend_dx12.cpp
@@ -472,6 +512,12 @@ struct TextureEntry {
     // log2 of how much larger this texture is than the game's own (replacement or
     // upscale); the shader divides it back out of the size it normalizes UVs by.
     std::uint8_t scale_shift{0u};
+    // VCSNX: the smallest texel alpha of the pixels uploaded (vcsnx::alpha::texture_min_alpha); 0 = unknown.
+    std::uint8_t min_alpha{0u};
+    // VCSNX: for a texture in VRAM, the fingerprint of the bytes this image was made from (vram_texture.hpp).
+    std::uint64_t vram_signature{0u};
+    // VCSNX: the levels of `image`, which refresh_texture_in_place() writes again.
+    std::uint32_t mip_levels{1u};
     // vcs::texture_signature() of the pixels this entry was uploaded from.
     std::uint64_t source_signature{0u};
     VkSampler sampler{VK_NULL_HANDLE};
@@ -528,6 +574,26 @@ struct Batch {
     std::uint32_t sampled_vram_address{};
 };
 
+#if defined(VCSNX)
+// One fullscreen pass of the three-pass glow (docs/superpowers/specs/2026-10-17-cheaper-post-design.md §3.1): its
+// target, input descriptor and pipeline. The vertical pass draws into bloom_image through bloom_render_pass and
+// bloom_framebuffer, which it does not own.
+struct GlowPass {
+    VkImage image{VK_NULL_HANDLE};
+    VkDeviceMemory memory{VK_NULL_HANDLE};
+    VkImageView view{VK_NULL_HANDLE};
+    VkRenderPass render_pass{VK_NULL_HANDLE};
+    VkFramebuffer framebuffer{VK_NULL_HANDLE};
+    bool owns_target{true};
+    VkDescriptorPool pool{VK_NULL_HANDLE};
+    VkDescriptorSet set{VK_NULL_HANDLE};
+    VkPipelineLayout layout{VK_NULL_HANDLE};
+    VkShaderModule shader{VK_NULL_HANDLE};
+    VkPipeline pipeline{VK_NULL_HANDLE};
+    std::uint32_t width{}, height{};
+};
+#endif
+
 struct VulkanGeState {
     GeGpuBackendReport report{};
     // Also read by ge_renderer.cpp's skip_owned/skip_displayed CPU-raster-
@@ -540,6 +606,7 @@ struct VulkanGeState {
     std::uint32_t display_framebuffer{};
     bool enabled{false};
     bool anisotropy_supported{false};
+    bool precise_occlusion{false};  // VCSNX: occlusionQueryPrecise enabled (VCSNX_GPU_DRAWS)
     float max_supported_anisotropy{1.0f};
 
     VkInstance instance{VK_NULL_HANDLE};
@@ -595,6 +662,11 @@ struct VulkanGeState {
     std::vector<VkImage> swapchain_images;
     std::vector<VkImageView> swapchain_views;
     std::vector<VkFramebuffer> swapchain_framebuffers;
+#if defined(VCSNX)
+    // VCSNX: one per swapchain image, signalled by the frame drawn into it and waited on by its present (spec
+    // 2026-10-15 §2.3).
+    std::vector<VkSemaphore> present_frame_done;
+#endif
     VkRenderPass present_render_pass{VK_NULL_HANDLE};
     VkSampler present_sampler{VK_NULL_HANDLE};
     VkDescriptorSetLayout present_descriptor_layout{VK_NULL_HANDLE};
@@ -682,6 +754,24 @@ struct VulkanGeState {
     VkShaderModule hw_packed_vertex_shader{VK_NULL_HANDLE};
     // VCSNX: psp_ge.frag compiled for the hardware layout (framebuffer format at offset 176).
     VkShaderModule hw_fragment_shader{VK_NULL_HANDLE};
+    // VCSNX: psp_ge.frag without its discard (docs/superpowers/specs/2026-10-17-no-discard-design.md §3.1), for draws
+    // whose alpha test can never fire; screen-space and hardware layouts.
+    VkShaderModule fragment_shader_no_discard{VK_NULL_HANDLE};
+    VkShaderModule hw_fragment_shader_no_discard{VK_NULL_HANDLE};
+    bool no_discard_enabled{false};
+    // VCSNX_DISCARD_CHECK=1 (no-discard spec §4.2): the check variants replace the no-discard ones, and set 1 of both
+    // pipeline layouts holds the counter they increment.
+    bool discard_check{false};
+    VkShaderModule fragment_shader_check{VK_NULL_HANDLE};
+    VkShaderModule hw_fragment_shader_check{VK_NULL_HANDLE};
+    VkDescriptorSetLayout check_layout{VK_NULL_HANDLE};
+    VkDescriptorPool check_pool{VK_NULL_HANDLE};
+    VkDescriptorSet check_set{VK_NULL_HANDLE};
+    VkBuffer check_buffer{VK_NULL_HANDLE};
+    VkDeviceMemory check_memory{VK_NULL_HANDLE};
+    volatile std::uint32_t *check_counter{nullptr};
+    std::uint32_t check_seen{0u};
+    long long check_report_ms{0};
     VkPipelineLayout hw_pipeline_layout{VK_NULL_HANDLE};
     std::unordered_map<std::uint64_t, VkPipeline> hw_pipelines;
 
@@ -711,6 +801,34 @@ struct VulkanGeState {
     VkDeviceMemory readback_memory{VK_NULL_HANDLE};
     bool readback_coherent{true}; // VCSNX: false when the readback memory is cached but not coherent
     VkDeviceSize readback_capacity{};
+#if defined(VCSNX)
+    // VCSNX: the frame halved on the GPU for the car reflection map (vcsnx::reflection_source_levels), read back
+    // with the frame; ge_gpu_backend_reflection_source() hands it out.
+    struct SmallLevel {
+        VkImage image{VK_NULL_HANDLE};
+        VkDeviceMemory memory{VK_NULL_HANDLE};
+        std::uint32_t width{};
+        std::uint32_t height{};
+    };
+    std::vector<SmallLevel> small_levels;
+    VkBuffer small_readback_buffer{VK_NULL_HANDLE};
+    VkDeviceMemory small_readback_memory{VK_NULL_HANDLE};
+    VkDeviceSize small_readback_capacity{};
+    std::vector<std::byte> small_rgba;
+    bool small_valid{};
+    // VCSNX: the frame readback in a ring (readback_ring.hpp), mapped once: slot 0 is readback_buffer, 1 and 2 are
+    // made beside it. The window leases the last finished frame and uploads it on the main thread.
+    // (The leases are readback_leases(): VulkanGeState is reset by assignment, which an atomic forbids.)
+    struct ReadbackSlot {
+        VkBuffer buffer{VK_NULL_HANDLE};
+        VkDeviceMemory memory{VK_NULL_HANDLE};
+        const std::byte *mapped{};
+    };
+    std::array<ReadbackSlot, vcsnx::kReadbackSlots> readback_slots;
+    bool readback_ring{};
+    int readback_latest{-1};    // the last finished frame's slot
+    int readback_recorded{-1};  // the slot the pending submission writes
+#endif
 
     // Experimental bloom pass (see [SimulateHDR] in the .ini). One extra
     // same-size image the bright-pass/blur fullscreen shader writes into,
@@ -754,6 +872,31 @@ struct VulkanGeState {
     VkDescriptorPool bloom_add_descriptor_pool{VK_NULL_HANDLE};
     VkDescriptorSet bloom_add_descriptor_set{VK_NULL_HANDLE};
     VkPipeline bloom_add_pipeline{VK_NULL_HANDLE};
+    // VCSNX (2026-10-17): the glow in three passes (bright, horizontal, vertical); VCSNX_BLOOM_SEPARABLE=0, a frame
+    // whose sides are not multiples of 4, or a failed setup keep bloom.frag's single pass.
+    bool glow_separable{false};
+    std::array<GlowPass, 3> glow_passes{};
+    // VCSNX_POST_COMPARE=N (Mac): on N frames, one every 30, today's glow and FXAA run beside the new ones and the
+    // four images are read back and compared (docs/superpowers/specs/2026-10-17-cheaper-post-design.md §4).
+    std::uint32_t compare_left{};
+    std::uint32_t compare_countdown{};
+    bool compare_pending{};
+    std::uint64_t compare_vblank{};  // the compared frame's: frames overlap, so only its collect reads the buffer
+    VkImage compare_glow_image{VK_NULL_HANDLE};
+    VkDeviceMemory compare_glow_memory{VK_NULL_HANDLE};
+    VkImageView compare_glow_view{VK_NULL_HANDLE};
+    VkFramebuffer compare_glow_framebuffer{VK_NULL_HANDLE};
+    VkImage compare_fxaa_image{VK_NULL_HANDLE};
+    VkDeviceMemory compare_fxaa_memory{VK_NULL_HANDLE};
+    VkImageView compare_fxaa_view{VK_NULL_HANDLE};
+    VkFramebuffer compare_fxaa_framebuffer{VK_NULL_HANDLE};
+    VkShaderModule compare_fxaa_shader{VK_NULL_HANDLE};
+    VkPipeline compare_fxaa_pipeline{VK_NULL_HANDLE};
+    VkBuffer compare_buffer{VK_NULL_HANDLE};  // glow new, glow old, fxaa new, fxaa old
+    VkDeviceMemory compare_memory{VK_NULL_HANDLE};
+    std::uint64_t compared_frames{};
+    int compare_glow_max{};
+    int compare_fxaa_max{};
 #endif
 
     // Single-pass FXAA (Rendering.SMAA/AntiAliasing -- see the field comment
@@ -990,6 +1133,66 @@ struct VulkanGeState {
     // can be attributed to CPU recording overhead vs actual GPU execution
     // time, instead of one combined number.
     double pending_cpu_record_us{0.0};
+#if defined(VCSNX)
+    // VCSNX: the frame in flight's timestamps (the GPU phases) and its submit time (present phases).
+    std::uint32_t stamp_base{0u};  // its first query in timestamp_pool (frame_stamp())
+    int upload_pair{-1};           // the pair of queries its texture uploads used, -1 for none
+    vcsnx::GpuFrameTimes gpu_frame{};
+    std::chrono::steady_clock::time_point frame_submit_time{};
+    // VCSNX: the frame's swapchain image acquire (presenting through Vulkan, spec 2026-10-15) and whether the frame in
+    // flight was presented in its own recording.
+    VkSemaphore present_acquired{VK_NULL_HANDLE};
+    bool pending_presented{false};
+    // VCSNX: the slot's small command buffer that draws its frame into a swapchain image right after the frame, its
+    // fence, and whether the frame just submitted is to be presented (final review 2026-10-15: drawing it inside the
+    // frame held an image for the whole frame, and with the Switch's 3 images the next frame often found none).
+    VkCommandBuffer present_cb{VK_NULL_HANDLE};
+    VkFence present_cb_fence{VK_NULL_HANDLE};
+    bool pending_present_wanted{false};
+
+    // VCSNX: what one frame in flight owns (2026-10-14). On the Switch the GPU sat idle ~8 ms per heavy frame while the
+    // render thread waited for its previous frame and only then recorded the next one. Now the next frame is
+    // recorded into the parked slot while the GPU still draws the one in flight, and that one is collected after the
+    // submit (finish_color_frame_impl). swap_frame_slot() exchanges the parked slot with the fields above it names.
+    struct FrameSlot {
+        VkCommandBuffer command_buffer{VK_NULL_HANDLE};
+        VkFence fence{VK_NULL_HANDLE};
+        VkBuffer vertex_buffer{VK_NULL_HANDLE};
+        VkDeviceMemory vertex_memory{VK_NULL_HANDLE};
+        VkDeviceSize vertex_capacity{};
+        void *vertex_mapped{nullptr};
+        VkBuffer hw_vertex_buffer{VK_NULL_HANDLE};
+        VkDeviceMemory hw_vertex_memory{VK_NULL_HANDLE};
+        VkDeviceSize hw_vertex_capacity{};
+        void *hw_vertex_mapped{nullptr};
+        VkBuffer hw_packed_vertex_buffer{VK_NULL_HANDLE};
+        VkDeviceMemory hw_packed_vertex_memory{VK_NULL_HANDLE};
+        VkDeviceSize hw_packed_vertex_capacity{};
+        void *hw_packed_vertex_mapped{nullptr};
+        VkBuffer hw_index_buffer{VK_NULL_HANDLE};
+        VkDeviceMemory hw_index_memory{VK_NULL_HANDLE};
+        VkDeviceSize hw_index_capacity{};
+        void *hw_index_mapped{nullptr};
+        VkBuffer small_readback_buffer{VK_NULL_HANDLE};
+        VkDeviceMemory small_readback_memory{VK_NULL_HANDLE};
+        bool submission_pending{false};
+        std::uint64_t pending_vblank{};
+        std::uint32_t pending_target_address{};
+        double pending_cpu_record_us{0.0};
+        int readback_recorded{-1};
+        std::uint32_t stamp_base{0u};
+        int upload_pair{-1};
+        vcsnx::GpuFrameTimes gpu_frame{};
+        std::chrono::steady_clock::time_point frame_submit_time{};
+        VkSemaphore present_acquired{VK_NULL_HANDLE};
+        bool pending_presented{false};
+        VkCommandBuffer present_cb{VK_NULL_HANDLE};
+        VkFence present_cb_fence{VK_NULL_HANDLE};
+        bool pending_present_wanted{false};
+    };
+    FrameSlot parked_slot;
+    bool overlap{false};  // the parked slot was made (VCSNX_OVERLAP=0 leaves it out)
+#endif
 
     // The winning bucket's address from the last frame, so selection can
     // stick with it rather than re-picking the single largest bucket fresh
@@ -1006,12 +1209,64 @@ struct VulkanGeState {
     bool frame_valid{false};
 };
 
+#if defined(VCSNX)
+void destroy_glow_pass(VulkanGeState &s, GlowPass &pass) noexcept;  // with the bloom resources (teardown)
+#endif
+
 VulkanGeState &state() {
     static VulkanGeState s;
     return s;
 }
 
 #if defined(VCSNX)
+// VCSNX: timestamp_pool holds each frame slot's stamps (gpu_phases.hpp, Begin..Grading), then kUploadPairs pairs the
+// texture uploads' command buffers take in turn: the uploads of the next frames open while one waits to be collected.
+constexpr std::uint32_t kFrameStamps = vcsnx::kStampUploadBegin;
+constexpr std::uint32_t kUploadPairs = 4u;
+constexpr std::uint32_t kTimestampQueries = 2u * kFrameStamps + 2u * kUploadPairs;
+[[nodiscard]] constexpr std::uint32_t upload_stamp(int pair, bool end) noexcept {
+    return 2u * kFrameStamps + 2u * static_cast<std::uint32_t>(pair) + (end ? 1u : 0u);
+}
+
+// VCSNX: exchanges what the frame in flight owns with the parked slot (VulkanGeState::FrameSlot).
+void swap_frame_slot(VulkanGeState &s) noexcept {
+    VulkanGeState::FrameSlot &p = s.parked_slot;
+    std::swap(s.command_buffer, p.command_buffer);
+    std::swap(s.fence, p.fence);
+    std::swap(s.vertex_buffer, p.vertex_buffer);
+    std::swap(s.vertex_memory, p.vertex_memory);
+    std::swap(s.vertex_capacity, p.vertex_capacity);
+    std::swap(s.vertex_mapped, p.vertex_mapped);
+    std::swap(s.hw_vertex_buffer, p.hw_vertex_buffer);
+    std::swap(s.hw_vertex_memory, p.hw_vertex_memory);
+    std::swap(s.hw_vertex_capacity, p.hw_vertex_capacity);
+    std::swap(s.hw_vertex_mapped, p.hw_vertex_mapped);
+    std::swap(s.hw_packed_vertex_buffer, p.hw_packed_vertex_buffer);
+    std::swap(s.hw_packed_vertex_memory, p.hw_packed_vertex_memory);
+    std::swap(s.hw_packed_vertex_capacity, p.hw_packed_vertex_capacity);
+    std::swap(s.hw_packed_vertex_mapped, p.hw_packed_vertex_mapped);
+    std::swap(s.hw_index_buffer, p.hw_index_buffer);
+    std::swap(s.hw_index_memory, p.hw_index_memory);
+    std::swap(s.hw_index_capacity, p.hw_index_capacity);
+    std::swap(s.hw_index_mapped, p.hw_index_mapped);
+    std::swap(s.small_readback_buffer, p.small_readback_buffer);
+    std::swap(s.small_readback_memory, p.small_readback_memory);
+    std::swap(s.submission_pending, p.submission_pending);
+    std::swap(s.pending_vblank, p.pending_vblank);
+    std::swap(s.pending_target_address, p.pending_target_address);
+    std::swap(s.pending_cpu_record_us, p.pending_cpu_record_us);
+    std::swap(s.readback_recorded, p.readback_recorded);
+    std::swap(s.stamp_base, p.stamp_base);
+    std::swap(s.upload_pair, p.upload_pair);
+    std::swap(s.gpu_frame, p.gpu_frame);
+    std::swap(s.frame_submit_time, p.frame_submit_time);
+    std::swap(s.present_acquired, p.present_acquired);
+    std::swap(s.pending_presented, p.pending_presented);
+    std::swap(s.present_cb, p.present_cb);
+    std::swap(s.present_cb_fence, p.present_cb_fence);
+    std::swap(s.pending_present_wanted, p.pending_present_wanted);
+}
+
 // VCSNX: every game pipeline compile is counted and logged (platform/switch/ge_slow_log.hpp).
 void vcsnx_note_pipeline_compile(const char *kind, std::chrono::steady_clock::time_point begin,
                                  std::size_t total) noexcept {
@@ -1199,6 +1454,67 @@ std::recursive_mutex &backend_mutex() {
     return ok;
 }
 
+#if defined(VCSNX)
+// VCSNX: the images and readback buffer of the car reflection map's source (vcsnx::reflection_source_levels).
+// Any failure leaves small_levels empty and the map samples the full readback, as before.
+void create_reflection_source(VulkanGeState &s) {
+    VkFormatProperties properties{};
+    vkGetPhysicalDeviceFormatProperties(s.physical_device, kColorFormat, &properties);
+    constexpr VkFormatFeatureFlags kNeeded = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
+                                             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    if ((properties.optimalTilingFeatures & kNeeded) != kNeeded) {
+        std::fprintf(stderr, "[vulkan] reflection source: no linear blits, the map samples the full frame\n");
+        return;
+    }
+    bool ok = true;
+    for (const auto &[width, height] : vcsnx::reflection_source_levels(s.width, s.height)) {
+        VulkanGeState::SmallLevel level{VK_NULL_HANDLE, VK_NULL_HANDLE, width, height};
+        VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        info.imageType = VK_IMAGE_TYPE_2D;
+        info.format = kColorFormat;
+        info.extent = {width, height, 1u};
+        info.mipLevels = 1u;
+        info.arrayLayers = 1u;
+        info.samples = VK_SAMPLE_COUNT_1_BIT;
+        info.tiling = VK_IMAGE_TILING_OPTIMAL;
+        info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ok = vkCreateImage(s.device, &info, nullptr, &level.image) == VK_SUCCESS;
+        if (ok) {
+            VkMemoryRequirements requirements{};
+            vkGetImageMemoryRequirements(s.device, level.image, &requirements);
+            std::uint32_t type_index = 0u;
+            VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            allocate.allocationSize = requirements.size;
+            ok = find_memory_type(s.physical_device, requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                  type_index);
+            allocate.memoryTypeIndex = type_index;
+            ok = ok && vkAllocateMemory(s.device, &allocate, nullptr, &level.memory) == VK_SUCCESS &&
+                 vkBindImageMemory(s.device, level.image, level.memory, 0) == VK_SUCCESS;
+        }
+        s.small_levels.push_back(level);
+        if (!ok) break;
+    }
+    if (ok && !s.small_levels.empty()) {
+        const VulkanGeState::SmallLevel &last = s.small_levels.back();
+        const VkDeviceSize bytes = VkDeviceSize{last.width} * last.height * 4u;
+        ok = create_readback_buffer(s, bytes, s.small_readback_buffer, s.small_readback_memory);
+        if (ok) s.small_readback_capacity = bytes;
+    }
+    if (!ok || s.small_levels.empty()) {
+        for (VulkanGeState::SmallLevel &level : s.small_levels) {
+            if (level.image != VK_NULL_HANDLE) vkDestroyImage(s.device, level.image, nullptr);
+            if (level.memory != VK_NULL_HANDLE) vkFreeMemory(s.device, level.memory, nullptr);
+        }
+        s.small_levels.clear();
+        return;
+    }
+    std::fprintf(stderr, "[vulkan] reflection source %ux%u (%zu halvings of %ux%u)\n", s.small_levels.back().width,
+                 s.small_levels.back().height, s.small_levels.size(), s.width, s.height);
+}
+#endif
+
 void transition_image(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to,
                       VkAccessFlags source_access, VkAccessFlags destination_access,
                       VkPipelineStageFlags source_stage, VkPipelineStageFlags destination_stage) {
@@ -1216,6 +1532,162 @@ void transition_image(VkCommandBuffer cmd, VkImage image, VkImageLayout from, Vk
     vkCmdPipelineBarrier(cmd, source_stage, destination_stage, 0, 0, nullptr, 0, nullptr, 1,
                          &barrier);
 }
+
+#if defined(VCSNX)
+// VCSNX: halves the frame (in TRANSFER_SRC_OPTIMAL) through small_levels with linear blits and copies the last level
+// to small_readback_buffer, in the frame's command buffer right after its readback copy.
+void record_reflection_source(VulkanGeState &s, VkImage source) {
+    if (s.small_levels.empty() || s.small_readback_buffer == VK_NULL_HANDLE) return;
+    VkImage from = source;
+    std::uint32_t from_width = s.width;
+    std::uint32_t from_height = s.height;
+    for (const VulkanGeState::SmallLevel &level : s.small_levels) {
+        transition_image(s.command_buffer, level.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         0u, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkImageBlit blit{};
+        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+        blit.srcOffsets[1] = {static_cast<std::int32_t>(from_width), static_cast<std::int32_t>(from_height), 1};
+        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+        blit.dstOffsets[1] = {static_cast<std::int32_t>(level.width), static_cast<std::int32_t>(level.height), 1};
+        vkCmdBlitImage(s.command_buffer, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, level.image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &blit, VK_FILTER_LINEAR);
+        transition_image(s.command_buffer, level.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        from = level.image;
+        from_width = level.width;
+        from_height = level.height;
+    }
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+    region.imageExtent = {from_width, from_height, 1u};
+    vkCmdCopyImageToBuffer(s.command_buffer, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.small_readback_buffer, 1u,
+                           &region);
+}
+
+// VCSNX: after the frame's fence, the small copy goes where ge_gpu_backend_reflection_source() hands it out.
+void collect_reflection_source(VulkanGeState &s) {
+    s.small_valid = false;
+    if (s.small_readback_capacity == 0u) return;
+    void *mapped = nullptr;
+    if (vkMapMemory(s.device, s.small_readback_memory, 0, s.small_readback_capacity, 0, &mapped) != VK_SUCCESS) return;
+    if (!s.readback_coherent) {
+        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = s.small_readback_memory;
+        range.size = VK_WHOLE_SIZE;
+        vkInvalidateMappedMemoryRanges(s.device, 1, &range);
+    }
+    s.small_rgba.resize(static_cast<std::size_t>(s.small_readback_capacity));
+    std::memcpy(s.small_rgba.data(), mapped, s.small_rgba.size());
+    vkUnmapMemory(s.device, s.small_readback_memory);
+    s.small_valid = true;
+}
+
+// VCSNX: how many times the window holds each readback slot (ge_gpu_backend_lease_frame); outside VulkanGeState,
+// which is reset by assignment.
+std::array<std::atomic<int>, vcsnx::kReadbackSlots> &readback_leases() noexcept {
+    static std::array<std::atomic<int>, vcsnx::kReadbackSlots> leases{};
+    return leases;
+}
+
+// VCSNX: readback_buffer and two more like it, each mapped once (readback_ring.hpp). Any failure leaves the ring off and
+// the frame copied out of readback_buffer as before.
+void create_readback_ring(VulkanGeState &s) {
+    bool ok = true;
+    for (std::size_t i = 0; ok && i < s.readback_slots.size(); ++i) {
+        VulkanGeState::ReadbackSlot &slot = s.readback_slots[i];
+        if (i == 0) {
+            slot.buffer = s.readback_buffer;
+            slot.memory = s.readback_memory;
+        } else {
+            ok = create_readback_buffer(s, s.readback_capacity, slot.buffer, slot.memory);
+        }
+        void *mapped = nullptr;
+        ok = ok && vkMapMemory(s.device, slot.memory, 0, s.readback_capacity, 0, &mapped) == VK_SUCCESS;
+        slot.mapped = static_cast<const std::byte *>(mapped);
+    }
+    s.readback_ring = ok;
+    if (ok)
+        std::fprintf(stderr, "[vulkan] frame readback ring: %d buffers, no copy on the game thread\n",
+                     vcsnx::kReadbackSlots);
+    else
+        std::fprintf(stderr, "[vulkan] frame readback ring: off\n");
+}
+
+// VCSNX: frees what the parked frame slot owns (its command buffer goes with the command pool).
+void destroy_parked_slot(VulkanGeState &s) {
+    VulkanGeState::FrameSlot &p = s.parked_slot;
+    const auto destroy = [&s](VkBuffer &buffer, VkDeviceMemory &memory, void **mapped) {
+        if (mapped != nullptr && *mapped != nullptr) vkUnmapMemory(s.device, memory);
+        if (mapped != nullptr) *mapped = nullptr;
+        if (buffer != VK_NULL_HANDLE) vkDestroyBuffer(s.device, buffer, nullptr);
+        if (memory != VK_NULL_HANDLE) vkFreeMemory(s.device, memory, nullptr);
+        buffer = VK_NULL_HANDLE;
+        memory = VK_NULL_HANDLE;
+    };
+    destroy(p.vertex_buffer, p.vertex_memory, &p.vertex_mapped);
+    destroy(p.hw_vertex_buffer, p.hw_vertex_memory, &p.hw_vertex_mapped);
+    destroy(p.hw_packed_vertex_buffer, p.hw_packed_vertex_memory, &p.hw_packed_vertex_mapped);
+    destroy(p.hw_index_buffer, p.hw_index_memory, &p.hw_index_mapped);
+    destroy(p.small_readback_buffer, p.small_readback_memory, nullptr);
+    if (p.fence != VK_NULL_HANDLE) vkDestroyFence(s.device, p.fence, nullptr);
+    p.fence = VK_NULL_HANDLE;
+    if (p.present_acquired != VK_NULL_HANDLE) vkDestroySemaphore(s.device, p.present_acquired, nullptr);
+    p.present_acquired = VK_NULL_HANDLE;
+    if (p.present_cb_fence != VK_NULL_HANDLE) vkDestroyFence(s.device, p.present_cb_fence, nullptr);
+    p.present_cb_fence = VK_NULL_HANDLE;
+    s.overlap = false;
+}
+
+// VCSNX: a second frame slot like the first (VulkanGeState::FrameSlot), so the next frame can be recorded while the
+// GPU draws the one in flight. VCSNX_OVERLAP=0, or any failure, leaves it out: frames are then recorded after the
+// previous one is done, as before.
+void create_parked_slot(VulkanGeState &s) {
+    if (const char *value = std::getenv("VCSNX_OVERLAP"); value != nullptr && std::strcmp(value, "0") == 0) {
+        std::fprintf(stderr, "[vulkan] frame overlap: off (VCSNX_OVERLAP=0)\n");
+        return;
+    }
+    VulkanGeState::FrameSlot &p = s.parked_slot;
+    VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    allocate.commandPool = s.command_pool;
+    allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocate.commandBufferCount = 1u;
+    VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    bool ok = vkAllocateCommandBuffers(s.device, &allocate, &p.command_buffer) == VK_SUCCESS &&
+              vkCreateFence(s.device, &fence_info, nullptr, &p.fence) == VK_SUCCESS;
+    const auto make = [&](VkDeviceSize bytes, VkBufferUsageFlags usage, VkBuffer &buffer, VkDeviceMemory &memory,
+                          VkDeviceSize &capacity, void *&mapped) {
+        ok = ok &&
+             create_buffer(s, bytes, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                           buffer, memory) &&
+             vkMapMemory(s.device, memory, 0, bytes, 0, &mapped) == VK_SUCCESS;
+        if (ok) capacity = bytes;
+    };
+    make(s.vertex_capacity, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, p.vertex_buffer, p.vertex_memory, p.vertex_capacity,
+         p.vertex_mapped);
+    make(s.hw_vertex_capacity, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, p.hw_vertex_buffer, p.hw_vertex_memory,
+         p.hw_vertex_capacity, p.hw_vertex_mapped);
+    make(s.hw_packed_vertex_capacity, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, p.hw_packed_vertex_buffer,
+         p.hw_packed_vertex_memory, p.hw_packed_vertex_capacity, p.hw_packed_vertex_mapped);
+    make(s.hw_index_capacity, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, p.hw_index_buffer, p.hw_index_memory,
+         p.hw_index_capacity, p.hw_index_mapped);
+    if (ok && s.small_readback_capacity != 0u)
+        ok = create_readback_buffer(s, s.small_readback_capacity, p.small_readback_buffer, p.small_readback_memory);
+    p.stamp_base = kFrameStamps;
+    if (!ok) {
+        destroy_parked_slot(s);
+        if (p.command_buffer != VK_NULL_HANDLE) vkFreeCommandBuffers(s.device, s.command_pool, 1, &p.command_buffer);
+        p = VulkanGeState::FrameSlot{};
+        std::fprintf(stderr, "[vulkan] frame overlap: off (no second frame slot)\n");
+        return;
+    }
+    s.overlap = true;
+    std::fprintf(stderr, "[vulkan] frame overlap: the next frame is recorded while the GPU draws the previous one "
+                         "(VCSNX_OVERLAP=0 turns it off)\n");
+}
+
+#endif
 
 [[nodiscard]] VkSampler get_sampler(VulkanGeState &s, const GeGpuDrawDescriptor &draw) {
     const std::uint64_t key = sampler_key(draw);
@@ -1333,6 +1805,237 @@ bool bind_from_texture_block(VulkanGeState &s, TextureEntry &entry, const VkMemo
 }
 #endif
 
+#if defined(VCSNX)
+// VCSNX: what the next presentation shows of the frame (platform/switch/present_source.hpp) and whether the game's
+// frames are paused (VCSNX's loading screen is up), spec 2026-10-15. Written by the main thread, read when a frame
+// is recorded.
+struct PresentPush {
+    float u{0.0f}, v{0.0f}, scale_u{1.0f}, scale_v{1.0f};
+};
+std::mutex &present_source_mutex() noexcept {
+    static std::mutex mutex;
+    return mutex;
+}
+PresentPush &present_source_state() noexcept {
+    static PresentPush source;
+    return source;
+}
+std::atomic<bool> &present_paused_state() noexcept {
+    static std::atomic<bool> paused{false};
+    return paused;
+}
+PresentPush present_push() noexcept {
+    std::lock_guard<std::mutex> lock(present_source_mutex());
+    return present_source_state();
+}
+
+// VCSNX_PRESENT_PHASES=1 also times the GPU's passes and the frame's uploads (gpu_phases.hpp).
+bool gpu_phases_on() noexcept {
+    static const bool on = std::getenv("VCSNX_PRESENT_PHASES") != nullptr;
+    return on;
+}
+// VCSNX_NO_DISCARD=0 draws every draw with today's shader (docs/superpowers/specs/2026-10-17-no-discard-design.md).
+// VCSNX_VRAM_REFRESH=0 keeps the first upload of a VRAM texture the game rewrites (platform/switch/vram_texture.hpp).
+bool vram_refresh_wanted() noexcept {
+    static const bool wanted = [] {
+        const char *value = std::getenv("VCSNX_VRAM_REFRESH");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    return wanted;
+}
+// [vram-tex] every 10 s with VCSNX_PRESENT_PHASES=1: VRAM textures refreshed, images made for VRAM textures, and draws
+// that still sampled stale bytes.
+struct VramTextureCounts {
+    std::atomic<std::uint64_t> refreshed{0u};
+    std::atomic<std::uint64_t> images_made{0u};
+    std::atomic<std::uint64_t> stale_draws{0u};
+};
+VramTextureCounts &vram_texture_counts() noexcept {
+    static VramTextureCounts counts;
+    return counts;
+}
+bool no_discard_wanted() noexcept {
+    const char *value = std::getenv("VCSNX_NO_DISCARD");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+}
+// VCSNX_DISCARD_CHECK=1 counts, on the GPU, pixels that would have failed in draws drawn without discard.
+bool discard_check_wanted() noexcept {
+    const char *value = std::getenv("VCSNX_DISCARD_CHECK");
+    return value != nullptr && value[0] == '1';
+}
+// After a pass of the frame: a timestamp once all earlier work is done, in the frame slot's queries.
+void stamp_gpu(const VulkanGeState &s, VkCommandBuffer cmd, vcsnx::GpuStamp stamp) noexcept {
+    if (s.timestamps_supported && gpu_phases_on())
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.timestamp_pool, s.stamp_base + stamp);
+}
+void record_glow_pass(VulkanGeState &s, const GlowPass &pass, const BloomPushConstants *push) noexcept {
+    VkClearValue clear{};
+    VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    begin.renderPass = pass.render_pass;
+    begin.framebuffer = pass.framebuffer;
+    begin.renderArea.extent = {pass.width, pass.height};
+    begin.clearValueCount = 1u;
+    begin.pClearValues = &clear;
+    vkCmdBeginRenderPass(s.command_buffer, &begin, VK_SUBPASS_CONTENTS_INLINE);
+    VkViewport viewport{};
+    viewport.width = static_cast<float>(pass.width);
+    viewport.height = static_cast<float>(pass.height);
+    viewport.maxDepth = 1.0f;
+    vkCmdSetViewport(s.command_buffer, 0, 1, &viewport);
+    VkRect2D scissor{{0, 0}, {pass.width, pass.height}};
+    vkCmdSetScissor(s.command_buffer, 0, 1, &scissor);
+    vkCmdBindPipeline(s.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pass.pipeline);
+    vkCmdBindDescriptorSets(s.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pass.layout, 0, 1, &pass.set, 0, nullptr);
+    if (push != nullptr)
+        vkCmdPushConstants(s.command_buffer, pass.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(*push), push);
+    vkCmdDraw(s.command_buffer, 3u, 1u, 0u, 0u);
+    vkCmdEndRenderPass(s.command_buffer);
+}
+
+// The next pass samples what this one wrote.
+void glow_read_barrier(VulkanGeState &s, VkImage image) noexcept {
+    transition_image(s.command_buffer, image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                     VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+}
+
+void record_glow_passes(VulkanGeState &s) noexcept {
+    BloomPushConstants push{};
+    push.texel_size[0] = 1.0f / static_cast<float>(s.width);
+    push.texel_size[1] = 1.0f / static_cast<float>(s.height);
+    push.threshold = s.bloom_threshold;
+    push.intensity = s.bloom_intensity;
+    record_glow_pass(s, s.glow_passes[0], &push);
+    glow_read_barrier(s, s.glow_passes[0].image);
+    record_glow_pass(s, s.glow_passes[1], nullptr);
+    glow_read_barrier(s, s.glow_passes[1].image);
+    record_glow_pass(s, s.glow_passes[2], &push);
+}
+
+void copy_to_compare(VulkanGeState &s, VkImage image, std::uint32_t width, std::uint32_t height,
+                     VkDeviceSize offset) noexcept {
+    VkBufferImageCopy region{};
+    region.bufferOffset = offset;
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.layerCount = 1u;
+    region.imageExtent = {width, height, 1u};
+    vkCmdCopyImageToBuffer(s.command_buffer, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.compare_buffer, 1, &region);
+}
+
+// After the new glow: bloom.frag's glow into the compare image, then both copied out; the glow goes back to
+// SHADER_READ_ONLY for the add pass.
+void record_glow_compare(VulkanGeState &s) noexcept {
+    VkClearValue clear{};
+    VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    begin.renderPass = s.bloom_render_pass;
+    begin.framebuffer = s.compare_glow_framebuffer;
+    begin.renderArea.extent = {s.bloom_width, s.bloom_height};
+    begin.clearValueCount = 1u;
+    begin.pClearValues = &clear;
+    vkCmdBeginRenderPass(s.command_buffer, &begin, VK_SUBPASS_CONTENTS_INLINE);
+    VkViewport viewport{};
+    viewport.width = static_cast<float>(s.bloom_width);
+    viewport.height = static_cast<float>(s.bloom_height);
+    viewport.maxDepth = 1.0f;
+    vkCmdSetViewport(s.command_buffer, 0, 1, &viewport);
+    VkRect2D scissor{{0, 0}, {s.bloom_width, s.bloom_height}};
+    vkCmdSetScissor(s.command_buffer, 0, 1, &scissor);
+    vkCmdBindPipeline(s.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, s.bloom_pipeline);
+    vkCmdBindDescriptorSets(s.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, s.bloom_pipeline_layout, 0, 1,
+                            &s.bloom_descriptor_set, 0, nullptr);
+    BloomPushConstants push{};
+    push.texel_size[0] = 1.0f / static_cast<float>(s.width);
+    push.texel_size[1] = 1.0f / static_cast<float>(s.height);
+    push.threshold = s.bloom_threshold;
+    push.intensity = s.bloom_intensity;
+    vkCmdPushConstants(s.command_buffer, s.bloom_pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+    vkCmdDraw(s.command_buffer, 3u, 1u, 0u, 0u);
+    vkCmdEndRenderPass(s.command_buffer);
+    for (const VkImage image : {s.bloom_image, s.compare_glow_image})
+        transition_image(s.command_buffer, image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                         VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT);
+    const VkDeviceSize glow_bytes = static_cast<VkDeviceSize>(s.bloom_width) * s.bloom_height * 4u;
+    copy_to_compare(s, s.bloom_image, s.bloom_width, s.bloom_height, 0u);
+    copy_to_compare(s, s.compare_glow_image, s.bloom_width, s.bloom_height, glow_bytes);
+    transition_image(s.command_buffer, s.bloom_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    // The frame both glows read, for the post-mortem; copied only now, so it adds no synchronization before them.
+    transition_image(s.command_buffer, s.color_image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    copy_to_compare(s, s.color_image, s.width, s.height,
+                    2u * glow_bytes + 2u * static_cast<VkDeviceSize>(s.width) * s.height * 4u);
+    transition_image(s.command_buffer, s.color_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+}
+
+// After the new FXAA (fxaa_image left TRANSFER_SRC by its pass): today's FXAA into the compare image, then both
+// copied out.
+void record_fxaa_compare(VulkanGeState &s) noexcept {
+    VkClearValue clear{};
+    VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    begin.renderPass = s.fxaa_render_pass;
+    begin.framebuffer = s.compare_fxaa_framebuffer;
+    begin.renderArea.extent = {s.width, s.height};
+    begin.clearValueCount = 1u;
+    begin.pClearValues = &clear;
+    vkCmdBeginRenderPass(s.command_buffer, &begin, VK_SUBPASS_CONTENTS_INLINE);
+    VkViewport viewport{};
+    viewport.width = static_cast<float>(s.width);
+    viewport.height = static_cast<float>(s.height);
+    viewport.maxDepth = 1.0f;
+    vkCmdSetViewport(s.command_buffer, 0, 1, &viewport);
+    VkRect2D scissor{{0, 0}, {s.width, s.height}};
+    vkCmdSetScissor(s.command_buffer, 0, 1, &scissor);
+    vkCmdBindPipeline(s.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, s.compare_fxaa_pipeline);
+    vkCmdBindDescriptorSets(s.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, s.fxaa_pipeline_layout, 0, 1,
+                            &s.fxaa_descriptor_set, 0, nullptr);
+    FxaaPushConstants push{};
+    push.texel_size[0] = 1.0f / static_cast<float>(s.width);
+    push.texel_size[1] = 1.0f / static_cast<float>(s.height);
+    vkCmdPushConstants(s.command_buffer, s.fxaa_pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+    vkCmdDraw(s.command_buffer, 3u, 1u, 0u, 0u);
+    vkCmdEndRenderPass(s.command_buffer);
+    const VkDeviceSize glow_bytes = static_cast<VkDeviceSize>(s.bloom_width) * s.bloom_height * 4u;
+    const VkDeviceSize frame_bytes = static_cast<VkDeviceSize>(s.width) * s.height * 4u;
+    copy_to_compare(s, s.fxaa_image, s.width, s.height, 2u * glow_bytes);
+    copy_to_compare(s, s.compare_fxaa_image, s.width, s.height, 2u * glow_bytes + frame_bytes);
+}
+// VCSNX_GPU_DRAWS=1: every 10 s one frame's scene gets a timestamp after each draw (gpu_draws.hpp). Only the thread
+// that finishes frames touches this.
+struct DrawProfile {
+    VkQueryPool pool{VK_NULL_HANDLE};
+    VkQueryPool occlusion{VK_NULL_HANDLE};  // pixels each draw wrote; VK_NULL_HANDLE when it could not be made
+    bool query_open{};
+    bool recording{};          // this frame's scene is being stamped
+    bool awaiting{};           // a stamped frame waits to be collected
+    std::uint64_t vblank{};    // that frame's
+    std::uint32_t stamps{};    // written so far
+    long long last_ms{-1'000'000};
+    std::vector<vcsnx::DrawSample> draws;
+    std::unordered_map<VkPipeline, std::uint64_t> pipeline_keys;
+    std::unordered_map<VkDescriptorSet, std::pair<std::uint32_t, std::uint32_t>> texture_sizes;
+};
+DrawProfile &draw_profile() noexcept {
+    static DrawProfile profile;
+    return profile;
+}
+bool gpu_draws_on() noexcept {
+    static const bool on = std::getenv("VCSNX_GPU_DRAWS") != nullptr;
+    return on;
+}
+// The pair of queries the uploads submitted last used (-1 for none); the frame submitted after them takes it.
+int &uploads_stamped() noexcept {
+    static int pair = -1;
+    return pair;
+}
+#endif
+
 // Non-blocking texture uploads. GPU queue order already guarantees an upload has finished before
 // any later draw samples it (the upload ends in a pipeline barrier to the fragment stage), so the
 // CPU never has to wait for it -- only the shared staging buffer must not be rewritten while the
@@ -1348,14 +2051,20 @@ struct AsyncUpload {
     std::byte *arena_ptr{nullptr};
     VkDeviceSize arena_used{0};
     VkCommandBuffer open_cmd{VK_NULL_HANDLE};
+#if defined(VCSNX)
+    int stamp_pair{-1};  // the open command buffer's pair of timestamps (GPU phases), -1 for none
+    int next_pair{0};
+#endif
 };
 constexpr VkDeviceSize kUploadArenaBytes = 48ull * 1024ull * 1024ull;
 AsyncUpload &async_upload() {
     static AsyncUpload u;
     return u;
 }
+// `wait_stage`: the stage of earlier work on the image that must be done before it is written (TOP_OF_PIPE for none).
 void record_texture_upload(VkCommandBuffer cmd, VkImage image, VkBuffer staging, VkDeviceSize offset,
-                           std::uint32_t width, std::uint32_t height, std::uint32_t mip_levels) noexcept;
+                           std::uint32_t width, std::uint32_t height, std::uint32_t mip_levels,
+                           VkPipelineStageFlags wait_stage) noexcept;
 // Release the previously submitted batch once the GPU is done with it.
 void wait_previous_upload(VulkanGeState &s) noexcept {
     AsyncUpload &u = async_upload();
@@ -1371,6 +2080,11 @@ void flush_uploads(VulkanGeState &s) noexcept {
     if (u.open_cmd == VK_NULL_HANDLE) return;
     VkCommandBuffer cmd = u.open_cmd;
     u.open_cmd = VK_NULL_HANDLE;
+#if defined(VCSNX)
+    const int stamp_pair = std::exchange(u.stamp_pair, -1);
+    if (stamp_pair >= 0)
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.timestamp_pool, upload_stamp(stamp_pair, true));
+#endif
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS) { vkFreeCommandBuffers(s.device, s.command_pool, 1, &cmd); return; }
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1u;
@@ -1382,6 +2096,9 @@ void flush_uploads(VulkanGeState &s) noexcept {
     }
     u.submitted_cmd = cmd;
     u.pending = true;
+#if defined(VCSNX)
+    uploads_stamped() = stamp_pair;
+#endif
 }
 void flush_uploads_and_wait(VulkanGeState &s) noexcept {
     flush_uploads(s);
@@ -1414,6 +2131,15 @@ void flush_uploads_and_wait(VulkanGeState &s) noexcept {
     if (u.open_cmd == VK_NULL_HANDLE) {
         u.open_cmd = begin_one_shot(s);
         if (u.open_cmd == VK_NULL_HANDLE) return false;
+#if defined(VCSNX)
+        if (s.timestamps_supported && gpu_phases_on()) {
+            u.stamp_pair = u.next_pair;
+            u.next_pair = (u.next_pair + 1) % static_cast<int>(kUploadPairs);
+            vkCmdResetQueryPool(u.open_cmd, s.timestamp_pool, upload_stamp(u.stamp_pair, false), 2u);
+            vkCmdWriteTimestamp(u.open_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.timestamp_pool,
+                                upload_stamp(u.stamp_pair, false));
+        }
+#endif
     }
     cmd = u.open_cmd;
     offset = u.arena_used;
@@ -1562,12 +2288,32 @@ void flush_uploads_and_wait(VulkanGeState &s) noexcept {
 
     out.width = width;
     out.height = height;
+    out.mip_levels = mip_levels;
     ++s.report.texture_descriptor_sets_allocated;
     return true;
 }
 
-[[nodiscard]] VkPipeline get_pipeline(VulkanGeState &s, const GeGpuDrawDescriptor &draw) {
-    const std::uint64_t key = pipeline_key(draw);
+#if defined(VCSNX)
+// VCSNX: the new pixels of a VRAM texture the game rewrote (vram_texture.hpp) go into the image the entry already has,
+// same size and levels: no new memory, view or descriptor, which on the Switch cost more than the 30 fps frame could
+// spare at three car reflection maps a frame (2026-10-18). The upload is submitted ahead of the next frame and after
+// every frame submitted before, and it waits for their fragment shaders, which may still sample the old pixels.
+[[nodiscard]] bool refresh_texture_in_place(VulkanGeState &s, TextureEntry &entry, std::span<const std::byte> pixels) {
+    const VkDeviceSize byte_size = VkDeviceSize{entry.width} * entry.height * 4u;
+    if (entry.image == VK_NULL_HANDLE || byte_size == 0u || pixels.size() < static_cast<std::size_t>(byte_size))
+        return false;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0u;
+    if (!acquire_upload_slot(s, byte_size, cmd, offset)) return false;
+    std::memcpy(async_upload().arena_ptr + offset, pixels.data(), static_cast<std::size_t>(byte_size));
+    record_texture_upload(cmd, entry.image, async_upload().arena, offset, entry.width, entry.height, entry.mip_levels,
+                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    return true;
+}
+#endif
+
+[[nodiscard]] VkPipeline get_pipeline(VulkanGeState &s, const GeGpuDrawDescriptor &draw, bool no_discard = false) {
+    const std::uint64_t key = pipeline_key(draw) | (static_cast<std::uint64_t>(no_discard ? 1u : 0u) << 16u);
     if (const auto found = s.pipelines.find(key); found != s.pipelines.end()) return found->second;
 
     std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
@@ -1579,7 +2325,8 @@ void flush_uploads_and_wait(VulkanGeState &s) noexcept {
     stages[1] = VkPipelineShaderStageCreateInfo{
         VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module = s.fragment_shader;
+    stages[1].module = !no_discard ? s.fragment_shader
+                       : s.discard_check ? s.fragment_shader_check : s.fragment_shader_no_discard;
     stages[1].pName = "main";
 
     VkVertexInputBindingDescription binding{};
@@ -1733,12 +2480,14 @@ void flush_uploads_and_wait(VulkanGeState &s) noexcept {
 // strips for this path, as D3D12 can; a Vulkan pipeline fixes its topology, so strips need their own.
 [[nodiscard]] VkPipeline get_hw_pipeline(VulkanGeState &s, const GeGpuDrawDescriptor &draw,
                                          bool packed_0115, bool cull_enabled,
-                                         bool accept_counter_clockwise, bool triangle_strip) {
+                                         bool accept_counter_clockwise, bool triangle_strip,
+                                         bool no_discard = false) {
     std::uint64_t key = pipeline_key(draw);
     key |= static_cast<std::uint64_t>(packed_0115 ? 1u : 0u) << 12u;
     key |= static_cast<std::uint64_t>(cull_enabled ? 1u : 0u) << 13u;
     key |= static_cast<std::uint64_t>(accept_counter_clockwise ? 1u : 0u) << 14u;
     key |= static_cast<std::uint64_t>(triangle_strip ? 1u : 0u) << 15u;
+    key |= static_cast<std::uint64_t>(no_discard ? 1u : 0u) << 16u;
     if (const auto found = s.hw_pipelines.find(key); found != s.hw_pipelines.end())
         return found->second;
 
@@ -1750,7 +2499,8 @@ void flush_uploads_and_wait(VulkanGeState &s) noexcept {
     stages[1] = VkPipelineShaderStageCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
 #if defined(VCSNX)
-    stages[1].module = s.hw_fragment_shader;
+    stages[1].module = !no_discard ? s.hw_fragment_shader
+                       : s.discard_check ? s.hw_fragment_shader_check : s.hw_fragment_shader_no_discard;
 #else
     stages[1].module = s.fragment_shader;
 #endif
@@ -1907,6 +2657,16 @@ void flush_uploads_and_wait(VulkanGeState &s) noexcept {
     return pipeline;
 }
 
+#if defined(VCSNX)
+// VCSNX: texture entries replaced by their HD copy or evicted, destroyed a few finishes later (delayed_release.hpp):
+// with the render thread the frame the GE worker is filling may still draw with them. Six finishes: two per game
+// frame (its frame and the vblank after), enough for that frame to be recorded and for the GPU to complete it.
+vcsnx::DelayedRelease<TextureEntry> &texture_graveyard() {
+    static vcsnx::DelayedRelease<TextureEntry> graveyard(6u);
+    return graveyard;
+}
+#endif
+
 void destroy_backend(VulkanGeState &s) noexcept {
     if (s.device != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(s.device);
@@ -1924,6 +2684,9 @@ void destroy_backend(VulkanGeState &s) noexcept {
         };
         for (auto &entry : s.textures) destroy_texture(entry.second);
         s.textures.clear();
+#if defined(VCSNX)
+        texture_graveyard().release_all(destroy_texture);
+#endif
         destroy_texture(s.dummy_texture);
 #if defined(VCSNX)
         // The textures above were destroyed first; their shared blocks go now.
@@ -1955,6 +2718,47 @@ void destroy_backend(VulkanGeState &s) noexcept {
         destroy_buffer(s.hw_index_buffer, s.hw_index_memory);
         destroy_buffer(s.bloom_readback_buffer, s.bloom_readback_memory);
 #if defined(VCSNX)
+        destroy_parked_slot(s);
+        if (s.present_acquired != VK_NULL_HANDLE) vkDestroySemaphore(s.device, s.present_acquired, nullptr);
+        s.present_acquired = VK_NULL_HANDLE;
+        if (s.present_cb_fence != VK_NULL_HANDLE) vkDestroyFence(s.device, s.present_cb_fence, nullptr);
+        s.present_cb_fence = VK_NULL_HANDLE;
+        destroy_buffer(s.small_readback_buffer, s.small_readback_memory);
+        for (std::size_t i = 1; i < s.readback_slots.size(); ++i)  // slot 0 is readback_buffer
+            destroy_buffer(s.readback_slots[i].buffer, s.readback_slots[i].memory);
+        s.readback_ring = false;
+        s.readback_latest = -1;
+        s.readback_recorded = -1;
+        for (VulkanGeState::SmallLevel &level : s.small_levels) {
+            if (level.image != VK_NULL_HANDLE) vkDestroyImage(s.device, level.image, nullptr);
+            if (level.memory != VK_NULL_HANDLE) vkFreeMemory(s.device, level.memory, nullptr);
+        }
+        s.small_levels.clear();
+        s.small_valid = false;
+        for (GlowPass &pass : s.glow_passes) destroy_glow_pass(s, pass);
+        s.glow_separable = false;
+        if (s.compare_fxaa_pipeline != VK_NULL_HANDLE) vkDestroyPipeline(s.device, s.compare_fxaa_pipeline, nullptr);
+        if (s.compare_fxaa_shader != VK_NULL_HANDLE) vkDestroyShaderModule(s.device, s.compare_fxaa_shader, nullptr);
+        if (s.compare_glow_framebuffer != VK_NULL_HANDLE)
+            vkDestroyFramebuffer(s.device, s.compare_glow_framebuffer, nullptr);
+        if (s.compare_fxaa_framebuffer != VK_NULL_HANDLE)
+            vkDestroyFramebuffer(s.device, s.compare_fxaa_framebuffer, nullptr);
+        if (s.compare_glow_view != VK_NULL_HANDLE) vkDestroyImageView(s.device, s.compare_glow_view, nullptr);
+        if (s.compare_glow_image != VK_NULL_HANDLE) vkDestroyImage(s.device, s.compare_glow_image, nullptr);
+        if (s.compare_glow_memory != VK_NULL_HANDLE) vkFreeMemory(s.device, s.compare_glow_memory, nullptr);
+        if (s.compare_fxaa_view != VK_NULL_HANDLE) vkDestroyImageView(s.device, s.compare_fxaa_view, nullptr);
+        if (s.compare_fxaa_image != VK_NULL_HANDLE) vkDestroyImage(s.device, s.compare_fxaa_image, nullptr);
+        if (s.compare_fxaa_memory != VK_NULL_HANDLE) vkFreeMemory(s.device, s.compare_fxaa_memory, nullptr);
+        if (s.compare_buffer != VK_NULL_HANDLE) vkDestroyBuffer(s.device, s.compare_buffer, nullptr);
+        if (s.compare_memory != VK_NULL_HANDLE) vkFreeMemory(s.device, s.compare_memory, nullptr);
+        s.compare_fxaa_pipeline = VK_NULL_HANDLE;
+        s.compare_fxaa_shader = VK_NULL_HANDLE;
+        s.compare_glow_framebuffer = s.compare_fxaa_framebuffer = VK_NULL_HANDLE;
+        s.compare_glow_view = s.compare_fxaa_view = VK_NULL_HANDLE;
+        s.compare_glow_image = s.compare_fxaa_image = VK_NULL_HANDLE;
+        s.compare_glow_memory = s.compare_fxaa_memory = s.compare_memory = VK_NULL_HANDLE;
+        s.compare_buffer = VK_NULL_HANDLE;
+        s.compare_left = 0u;
         if (s.bloom_add_pipeline != VK_NULL_HANDLE) vkDestroyPipeline(s.device, s.bloom_add_pipeline, nullptr);
         if (s.bloom_add_descriptor_pool != VK_NULL_HANDLE)
             vkDestroyDescriptorPool(s.device, s.bloom_add_descriptor_pool, nullptr);
@@ -2115,8 +2919,27 @@ void destroy_backend(VulkanGeState &s) noexcept {
             vkDestroyShaderModule(s.device, s.hw_packed_vertex_shader, nullptr);
         if (s.hw_fragment_shader != VK_NULL_HANDLE)
             vkDestroyShaderModule(s.device, s.hw_fragment_shader, nullptr);
+        if (s.fragment_shader_no_discard != VK_NULL_HANDLE)
+            vkDestroyShaderModule(s.device, s.fragment_shader_no_discard, nullptr);
+        if (s.hw_fragment_shader_no_discard != VK_NULL_HANDLE)
+            vkDestroyShaderModule(s.device, s.hw_fragment_shader_no_discard, nullptr);
+        if (s.check_counter != nullptr) {
+            std::fprintf(stderr, "[discard-check] total failed=%u\n", static_cast<unsigned>(*s.check_counter));
+            vkUnmapMemory(s.device, s.check_memory);
+        }
+        if (s.fragment_shader_check != VK_NULL_HANDLE) vkDestroyShaderModule(s.device, s.fragment_shader_check, nullptr);
+        if (s.hw_fragment_shader_check != VK_NULL_HANDLE)
+            vkDestroyShaderModule(s.device, s.hw_fragment_shader_check, nullptr);
+        if (s.check_buffer != VK_NULL_HANDLE) vkDestroyBuffer(s.device, s.check_buffer, nullptr);
+        if (s.check_memory != VK_NULL_HANDLE) vkFreeMemory(s.device, s.check_memory, nullptr);
+        if (s.check_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(s.device, s.check_pool, nullptr);
+        if (s.check_layout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(s.device, s.check_layout, nullptr);
         if (s.timestamp_pool != VK_NULL_HANDLE)
             vkDestroyQueryPool(s.device, s.timestamp_pool, nullptr);
+#if defined(VCSNX)
+        if (draw_profile().pool != VK_NULL_HANDLE) vkDestroyQueryPool(s.device, draw_profile().pool, nullptr);
+        draw_profile() = DrawProfile{};
+#endif
         if (s.fence != VK_NULL_HANDLE) vkDestroyFence(s.device, s.fence, nullptr);
         if (s.command_pool != VK_NULL_HANDLE)
             vkDestroyCommandPool(s.device, s.command_pool, nullptr);
@@ -2137,6 +2960,153 @@ void destroy_backend(VulkanGeState &s) noexcept {
     info.pCode = code;
     return vkCreateShaderModule(s.device, &info, nullptr, &out) == VK_SUCCESS;
 }
+
+#if defined(VCSNX)
+// A fullscreen-triangle pipeline with no blending, for a one-attachment render pass.
+[[nodiscard]] VkPipeline create_fullscreen_pipeline(VulkanGeState &s, VkShaderModule vertex, VkShaderModule fragment,
+                                                    VkPipelineLayout layout, VkRenderPass render_pass) {
+    std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
+    stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vertex;
+    stages[0].pName = "main";
+    stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fragment;
+    stages[1].pName = "main";
+    VkPipelineVertexInputStateCreateInfo vertex_input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    viewport.viewportCount = 1u;
+    viewport.scissorCount = 1u;
+    VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.cullMode = VK_CULL_MODE_NONE;
+    raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    raster.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    VkPipelineColorBlendAttachmentState blend{};
+    blend.colorWriteMask =
+        VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo color_blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    color_blend.attachmentCount = 1u;
+    color_blend.pAttachments = &blend;
+    const std::array<VkDynamicState, 2> dynamic_states{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dynamic.dynamicStateCount = static_cast<std::uint32_t>(dynamic_states.size());
+    dynamic.pDynamicStates = dynamic_states.data();
+    VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    info.stageCount = static_cast<std::uint32_t>(stages.size());
+    info.pStages = stages.data();
+    info.pVertexInputState = &vertex_input;
+    info.pInputAssemblyState = &assembly;
+    info.pViewportState = &viewport;
+    info.pRasterizationState = &raster;
+    info.pMultisampleState = &multisample;
+    info.pDepthStencilState = &depth;
+    info.pColorBlendState = &color_blend;
+    info.pDynamicState = &dynamic;
+    info.layout = layout;
+    info.renderPass = render_pass;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    if (vkCreateGraphicsPipelines(s.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    return pipeline;
+}
+
+// A one-attachment render pass that leaves its image ready to be sampled.
+[[nodiscard]] VkRenderPass create_sampled_target_pass(VulkanGeState &s, VkFormat format) {
+    VkAttachmentDescription attachment{};
+    attachment.format = format;
+    attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;  // every texel is written
+    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attachment.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkAttachmentReference ref{0u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1u;
+    subpass.pColorAttachments = &ref;
+    VkRenderPassCreateInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    info.attachmentCount = 1u;
+    info.pAttachments = &attachment;
+    info.subpassCount = 1u;
+    info.pSubpasses = &subpass;
+#if defined(VCSNX)
+    info.dependencyCount = 1u;
+    info.pDependencies = &kPassOutputRead;
+#endif
+    VkRenderPass pass = VK_NULL_HANDLE;
+    if (vkCreateRenderPass(s.device, &info, nullptr, &pass) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return pass;
+}
+
+// The pass's own render pass and framebuffer (when it owns its target), its input descriptor and its pipeline.
+[[nodiscard]] bool finish_glow_pass(VulkanGeState &s, GlowPass &pass, VkFormat format, VkImageView input,
+                                    const std::uint32_t *spv, std::size_t spv_bytes, bool push) {
+    if (pass.owns_target) {
+        pass.render_pass = create_sampled_target_pass(s, format);
+        if (pass.render_pass == VK_NULL_HANDLE) return false;
+        VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fb.renderPass = pass.render_pass;
+        fb.attachmentCount = 1u;
+        fb.pAttachments = &pass.view;
+        fb.width = pass.width;
+        fb.height = pass.height;
+        fb.layers = 1u;
+        if (vkCreateFramebuffer(s.device, &fb, nullptr, &pass.framebuffer) != VK_SUCCESS) return false;
+    }
+    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u};
+    VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pool_info.maxSets = 1u;
+    pool_info.poolSizeCount = 1u;
+    pool_info.pPoolSizes = &size;
+    if (vkCreateDescriptorPool(s.device, &pool_info, nullptr, &pass.pool) != VK_SUCCESS) return false;
+    VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    allocate.descriptorPool = pass.pool;
+    allocate.descriptorSetCount = 1u;
+    allocate.pSetLayouts = &s.bloom_descriptor_layout;
+    if (vkAllocateDescriptorSets(s.device, &allocate, &pass.set) != VK_SUCCESS) return false;
+    VkDescriptorImageInfo image_info{s.bloom_sampler, input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = pass.set;
+    write.descriptorCount = 1u;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &image_info;
+    vkUpdateDescriptorSets(s.device, 1, &write, 0, nullptr);
+    VkPushConstantRange range{VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(BloomPushConstants)};
+    VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    layout_info.setLayoutCount = 1u;
+    layout_info.pSetLayouts = &s.bloom_descriptor_layout;
+    layout_info.pushConstantRangeCount = push ? 1u : 0u;
+    layout_info.pPushConstantRanges = push ? &range : nullptr;
+    if (vkCreatePipelineLayout(s.device, &layout_info, nullptr, &pass.layout) != VK_SUCCESS) return false;
+    if (!create_shader_module(s, spv, spv_bytes, pass.shader)) return false;
+    pass.pipeline = create_fullscreen_pipeline(s, s.bloom_vertex_shader, pass.shader, pass.layout, pass.render_pass);
+    return pass.pipeline != VK_NULL_HANDLE;
+}
+
+void destroy_glow_pass(VulkanGeState &s, GlowPass &pass) noexcept {
+    if (pass.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(s.device, pass.pipeline, nullptr);
+    if (pass.shader != VK_NULL_HANDLE) vkDestroyShaderModule(s.device, pass.shader, nullptr);
+    if (pass.layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(s.device, pass.layout, nullptr);
+    if (pass.pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(s.device, pass.pool, nullptr);
+    if (pass.owns_target) {
+        if (pass.framebuffer != VK_NULL_HANDLE) vkDestroyFramebuffer(s.device, pass.framebuffer, nullptr);
+        if (pass.render_pass != VK_NULL_HANDLE) vkDestroyRenderPass(s.device, pass.render_pass, nullptr);
+        if (pass.view != VK_NULL_HANDLE) vkDestroyImageView(s.device, pass.view, nullptr);
+        if (pass.image != VK_NULL_HANDLE) vkDestroyImage(s.device, pass.image, nullptr);
+        if (pass.memory != VK_NULL_HANDLE) vkFreeMemory(s.device, pass.memory, nullptr);
+    }
+    pass = GlowPass{};
+}
+#endif
 
 [[nodiscard]] std::uint32_t environment_dimension(const char *name, std::uint32_t fallback) {
     const char *text = std::getenv(name);
@@ -2359,6 +3329,17 @@ void destroy_backend(VulkanGeState &s) noexcept {
     s.anisotropy_supported = supported_features.samplerAnisotropy == VK_TRUE;
     VkPhysicalDeviceFeatures enabled_features{};
     enabled_features.samplerAnisotropy = s.anisotropy_supported ? VK_TRUE : VK_FALSE;
+#if defined(VCSNX)
+    // VCSNX_GPU_DRAWS: exact pixel counts per draw; without it an occlusion query may only say "some".
+    s.precise_occlusion = gpu_draws_on() && supported_features.occlusionQueryPrecise == VK_TRUE;
+    enabled_features.occlusionQueryPrecise = s.precise_occlusion ? VK_TRUE : VK_FALSE;
+#if defined(VCSNX)
+    s.discard_check = discard_check_wanted() && supported_features.fragmentStoresAndAtomics == VK_TRUE;
+    enabled_features.fragmentStoresAndAtomics = s.discard_check ? VK_TRUE : VK_FALSE;
+    if (discard_check_wanted() && !s.discard_check)
+        std::fprintf(stderr, "[discard-check] fragmentStoresAndAtomics unsupported; off\n");
+#endif
+#endif
 
     VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     device_info.queueCreateInfoCount = 1u;
@@ -2419,11 +3400,20 @@ void destroy_backend(VulkanGeState &s) noexcept {
         if (device_properties.limits.timestampComputeAndGraphics && family_supports_timestamps) {
             VkQueryPoolCreateInfo query_pool_info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             query_pool_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+#if defined(VCSNX)
+            query_pool_info.queryCount = kTimestampQueries;  // one after each pass, per frame slot (gpu_phases.hpp)
+#else
             query_pool_info.queryCount = 2u;
+#endif
             if (vkCreateQueryPool(s.device, &query_pool_info, nullptr, &s.timestamp_pool) ==
                 VK_SUCCESS) {
                 s.timestamps_supported = true;
+#if defined(VCSNX) && defined(__SWITCH__)
+                s.timestamp_period_ns = static_cast<float>(
+                    vcsnx::gpu_timestamp_period_ns(device_properties.limits.timestampPeriod, true));
+#else
                 s.timestamp_period_ns = device_properties.limits.timestampPeriod;
+#endif
             }
         }
     }
@@ -2565,6 +3555,10 @@ void destroy_backend(VulkanGeState &s) noexcept {
     render_pass_info.pAttachments = attachments.data();
     render_pass_info.subpassCount = 1u;
     render_pass_info.pSubpasses = &subpass;
+#if defined(VCSNX)
+    render_pass_info.dependencyCount = 1u;
+    render_pass_info.pDependencies = &kPassOutputRead;
+#endif
     if (vkCreateRenderPass(s.device, &render_pass_info, nullptr, &s.render_pass) != VK_SUCCESS) {
         error = "vkCreateRenderPass failed";
         return false;
@@ -2603,6 +3597,24 @@ void destroy_backend(VulkanGeState &s) noexcept {
     }
     s.report.shader_modules_created = true;
     s.report.textured_shader_modules_created = true;
+#if defined(VCSNX)
+    if (no_discard_wanted()) {
+        s.no_discard_enabled =
+            create_shader_module(s, kPspGeNoDiscardFragSpv, sizeof(kPspGeNoDiscardFragSpv),
+                                 s.fragment_shader_no_discard) &&
+            create_shader_module(s, kPspGeHwNoDiscardFragSpv, sizeof(kPspGeHwNoDiscardFragSpv),
+                                 s.hw_fragment_shader_no_discard);
+        if (s.no_discard_enabled && s.discard_check)
+            s.discard_check =
+                create_shader_module(s, kPspGeDiscardCheckFragSpv, sizeof(kPspGeDiscardCheckFragSpv),
+                                     s.fragment_shader_check) &&
+                create_shader_module(s, kPspGeHwDiscardCheckFragSpv, sizeof(kPspGeHwDiscardCheckFragSpv),
+                                     s.hw_fragment_shader_check);
+        std::fprintf(stderr, "[no-discard] %s\n", s.no_discard_enabled ? "on" : "shader modules failed; off");
+    } else {
+        std::fprintf(stderr, "[no-discard] off (VCSNX_NO_DISCARD=0)\n");
+    }
+#endif
 
     VkDescriptorSetLayoutBinding binding{};
     binding.binding = 0u;
@@ -2650,12 +3662,62 @@ void destroy_backend(VulkanGeState &s) noexcept {
     }
     s.report.texture_descriptor_pool_created = true;
 
+#if defined(VCSNX)
+    if (s.discard_check) {
+        VkDescriptorSetLayoutBinding check_binding{};
+        check_binding.binding = 0u;
+        check_binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        check_binding.descriptorCount = 1u;
+        check_binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        VkDescriptorSetLayoutCreateInfo check_layout_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        check_layout_info.bindingCount = 1u;
+        check_layout_info.pBindings = &check_binding;
+        const VkDescriptorPoolSize check_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u};
+        VkDescriptorPoolCreateInfo check_pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        check_pool_info.maxSets = 1u;
+        check_pool_info.poolSizeCount = 1u;
+        check_pool_info.pPoolSizes = &check_size;
+        bool ok = vkCreateDescriptorSetLayout(s.device, &check_layout_info, nullptr, &s.check_layout) == VK_SUCCESS &&
+                  vkCreateDescriptorPool(s.device, &check_pool_info, nullptr, &s.check_pool) == VK_SUCCESS &&
+                  create_buffer(s, 256u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                s.check_buffer, s.check_memory);
+        void *mapped = nullptr;
+        if (ok) {
+            VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            allocate.descriptorPool = s.check_pool;
+            allocate.descriptorSetCount = 1u;
+            allocate.pSetLayouts = &s.check_layout;
+            ok = vkAllocateDescriptorSets(s.device, &allocate, &s.check_set) == VK_SUCCESS &&
+                 vkMapMemory(s.device, s.check_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS;
+        }
+        if (ok) {
+            s.check_counter = static_cast<volatile std::uint32_t *>(mapped);
+            *s.check_counter = 0u;
+            VkDescriptorBufferInfo buffer_info{s.check_buffer, 0u, 256u};
+            VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            write.dstSet = s.check_set;
+            write.descriptorCount = 1u;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            write.pBufferInfo = &buffer_info;
+            vkUpdateDescriptorSets(s.device, 1u, &write, 0u, nullptr);
+        }
+        s.discard_check = ok;
+        std::fprintf(stderr, "[discard-check] %s\n", ok ? "on" : "setup failed; off");
+    }
+    const std::array<VkDescriptorSetLayout, 2> set_layouts{s.descriptor_layout, s.check_layout};
+#endif
     VkPushConstantRange push_range{};
     push_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     push_range.size = sizeof(PushConstants);
     VkPipelineLayoutCreateInfo pipeline_layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+#if defined(VCSNX)
+    pipeline_layout_info.setLayoutCount = s.discard_check ? 2u : 1u;
+    pipeline_layout_info.pSetLayouts = set_layouts.data();
+#else
     pipeline_layout_info.setLayoutCount = 1u;
     pipeline_layout_info.pSetLayouts = &s.descriptor_layout;
+#endif
     pipeline_layout_info.pushConstantRangeCount = 1u;
     pipeline_layout_info.pPushConstantRanges = &push_range;
     if (vkCreatePipelineLayout(s.device, &pipeline_layout_info, nullptr, &s.pipeline_layout) !=
@@ -2686,8 +3748,13 @@ void destroy_backend(VulkanGeState &s) noexcept {
     hw_push_ranges[1].size = sizeof(std::uint32_t);
     static_assert(sizeof(HwTransformPushConstants) == 176u, "psp_ge.frag VCS_HW_PUSH_LAYOUT reads offset 176");
     VkPipelineLayoutCreateInfo hw_pipeline_layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+#if defined(VCSNX)
+    hw_pipeline_layout_info.setLayoutCount = s.discard_check ? 2u : 1u;
+    hw_pipeline_layout_info.pSetLayouts = set_layouts.data();
+#else
     hw_pipeline_layout_info.setLayoutCount = 1u;
     hw_pipeline_layout_info.pSetLayouts = &s.descriptor_layout;
+#endif
 #if defined(VCSNX)
     hw_pipeline_layout_info.pushConstantRangeCount = static_cast<std::uint32_t>(hw_push_ranges.size());
 #else
@@ -2760,6 +3827,11 @@ void destroy_backend(VulkanGeState &s) noexcept {
         return false;
     }
     s.readback_capacity = readback_bytes;
+#if defined(VCSNX)
+    create_reflection_source(s);  // without it the map samples the full readback
+    create_readback_ring(s);       // without it the frame is copied out of readback_buffer as before
+    create_parked_slot(s);         // without it each frame is recorded after the previous one is done, as before
+#endif
     s.report.transfer_buffer_created = true;
     s.report.transfer_memory_mapped = true;
 
@@ -2774,7 +3846,8 @@ void destroy_backend(VulkanGeState &s) noexcept {
 #if defined(VCSNX)
         s.bloom_width = std::max(1u, s.width / 4u);
         s.bloom_height = std::max(1u, s.height / 4u);
-        if (!create_attachment(kColorFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        if (!create_attachment(kColorFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT,  // VCSNX_POST_COMPARE copies it out
                                VK_IMAGE_ASPECT_COLOR_BIT, s.bloom_image, s.bloom_memory, s.bloom_view,
                                s.bloom_width, s.bloom_height)) {
             bloom_ok = false;
@@ -2813,6 +3886,10 @@ void destroy_backend(VulkanGeState &s) noexcept {
             bloom_render_pass_info.pAttachments = &bloom_attachment;
             bloom_render_pass_info.subpassCount = 1u;
             bloom_render_pass_info.pSubpasses = &bloom_subpass;
+#if defined(VCSNX)
+            bloom_render_pass_info.dependencyCount = 1u;
+            bloom_render_pass_info.pDependencies = &kPassOutputRead;
+#endif
             if (vkCreateRenderPass(s.device, &bloom_render_pass_info, nullptr,
                                    &s.bloom_render_pass) != VK_SUCCESS) {
                 bloom_ok = false;
@@ -3035,6 +4112,8 @@ void destroy_backend(VulkanGeState &s) noexcept {
                 add_pass_info.pAttachments = &add_attachment;
                 add_pass_info.subpassCount = 1u;
                 add_pass_info.pSubpasses = &add_subpass;
+                add_pass_info.dependencyCount = 1u;
+                add_pass_info.pDependencies = &kPassOutputRead;
                 bloom_ok = vkCreateRenderPass(s.device, &add_pass_info, nullptr, &s.bloom_add_render_pass) == VK_SUCCESS;
             }
             if (bloom_ok) {
@@ -3111,6 +4190,40 @@ void destroy_backend(VulkanGeState &s) noexcept {
         std::fprintf(stderr, "[bloom] setup %s threshold=%.2f intensity=%.2f\n",
                     bloom_ok ? "OK" : "FAILED (feature left disabled)", s.bloom_threshold,
                     s.bloom_intensity);
+#if defined(VCSNX)
+        if (s.bloom_enabled && vcsnx::bloom::three_passes_supported(s.width, s.height)) {
+            const char *flag = VCS_ENV("VCSNX_BLOOM_SEPARABLE");
+            const bool wanted = flag == nullptr || std::strcmp(flag, "0") != 0;
+            GlowPass &bright = s.glow_passes[0], &horizontal = s.glow_passes[1], &vertical = s.glow_passes[2];
+            constexpr VkFormat kGlowFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+            constexpr VkImageUsageFlags kUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            bright.width = s.width + 5u;
+            bright.height = s.height + 5u;
+            horizontal.width = s.bloom_width;
+            horizontal.height = s.height + 5u;
+            vertical.owns_target = false;
+            vertical.view = s.bloom_view;
+            vertical.render_pass = s.bloom_render_pass;
+            vertical.framebuffer = s.bloom_framebuffer;
+            vertical.width = s.bloom_width;
+            vertical.height = s.bloom_height;
+            s.glow_separable =
+                wanted &&
+                create_attachment(kGlowFormat, kUsage, VK_IMAGE_ASPECT_COLOR_BIT, bright.image, bright.memory,
+                                  bright.view, bright.width, bright.height) &&
+                create_attachment(kGlowFormat, kUsage, VK_IMAGE_ASPECT_COLOR_BIT, horizontal.image, horizontal.memory,
+                                  horizontal.view, horizontal.width, horizontal.height) &&
+                finish_glow_pass(s, bright, kGlowFormat, s.color_view, kBloomBrightFragSpv,
+                                 sizeof(kBloomBrightFragSpv), true) &&
+                finish_glow_pass(s, horizontal, kGlowFormat, bright.view, kBloomHorizontalFragSpv,
+                                 sizeof(kBloomHorizontalFragSpv), false) &&
+                finish_glow_pass(s, vertical, kColorFormat, horizontal.view, kBloomVerticalFragSpv,
+                                 sizeof(kBloomVerticalFragSpv), true);
+            if (!s.glow_separable)
+                for (GlowPass &pass : s.glow_passes) destroy_glow_pass(s, pass);
+        }
+        std::fprintf(stderr, "[bloom] glow in %s\n", s.glow_separable ? "three passes" : "one pass");
+#endif
     }
 
     // --- FXAA (Rendering.SMAA/AntiAliasing) ---------------------------------
@@ -3144,6 +4257,10 @@ void destroy_backend(VulkanGeState &s) noexcept {
             fxaa_render_pass_info.pAttachments = &fxaa_attachment;
             fxaa_render_pass_info.subpassCount = 1u;
             fxaa_render_pass_info.pSubpasses = &fxaa_subpass;
+#if defined(VCSNX)
+            fxaa_render_pass_info.dependencyCount = 1u;
+            fxaa_render_pass_info.pDependencies = &kPassOutputRead;
+#endif
             if (vkCreateRenderPass(s.device, &fxaa_render_pass_info, nullptr,
                                    &s.fxaa_render_pass) != VK_SUCCESS) {
                 fxaa_ok = false;
@@ -3398,6 +4515,10 @@ void destroy_backend(VulkanGeState &s) noexcept {
             info.pAttachments = &attachment;
             info.subpassCount = 1u;
             info.pSubpasses = &subpass;
+#if defined(VCSNX)
+            info.dependencyCount = 1u;
+            info.pDependencies = &kPassOutputRead;
+#endif
             return vkCreateRenderPass(s.device, &info, nullptr, &pass) == VK_SUCCESS;
         };
         ok = ok && make_pass(VK_FORMAT_R8G8_UNORM, s.smaa_pass[0]);
@@ -3562,6 +4683,47 @@ void destroy_backend(VulkanGeState &s) noexcept {
         s.smaa_ready = ok;
         std::fprintf(stderr, "[smaa] setup %s\n", ok ? "OK" : "FAILED (FXAA stays)");
     }
+#if defined(VCSNX)
+    if (const char *n = VCS_ENV("VCSNX_POST_COMPARE"); n != nullptr && s.glow_separable && s.fxaa_enabled &&
+                                                       !s.smaa_ready) {
+        const auto frames = static_cast<std::uint32_t>(std::strtoul(n, nullptr, 10));
+        constexpr VkImageUsageFlags kUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        const VkDeviceSize glow_bytes = static_cast<VkDeviceSize>(s.bloom_width) * s.bloom_height * 4u;
+        const VkDeviceSize frame_bytes = static_cast<VkDeviceSize>(s.width) * s.height * 4u;
+        bool ok = frames > 0u &&
+                  create_attachment(kColorFormat, kUsage, VK_IMAGE_ASPECT_COLOR_BIT, s.compare_glow_image,
+                                    s.compare_glow_memory, s.compare_glow_view, s.bloom_width, s.bloom_height) &&
+                  create_attachment(kColorFormat, kUsage, VK_IMAGE_ASPECT_COLOR_BIT, s.compare_fxaa_image,
+                                    s.compare_fxaa_memory, s.compare_fxaa_view) &&
+                  create_buffer(s, 2u * glow_bytes + 3u * frame_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                s.compare_buffer, s.compare_memory) &&
+                  create_shader_module(s, kFxaaReferenceFragSpv, sizeof(kFxaaReferenceFragSpv),
+                                       s.compare_fxaa_shader);
+        if (ok) {
+            VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+            fb.renderPass = s.bloom_render_pass;
+            fb.attachmentCount = 1u;
+            fb.pAttachments = &s.compare_glow_view;
+            fb.width = s.bloom_width;
+            fb.height = s.bloom_height;
+            fb.layers = 1u;
+            ok = vkCreateFramebuffer(s.device, &fb, nullptr, &s.compare_glow_framebuffer) == VK_SUCCESS;
+            fb.renderPass = s.fxaa_render_pass;
+            fb.pAttachments = &s.compare_fxaa_view;
+            fb.width = s.width;
+            fb.height = s.height;
+            ok = ok && vkCreateFramebuffer(s.device, &fb, nullptr, &s.compare_fxaa_framebuffer) == VK_SUCCESS;
+            s.compare_fxaa_pipeline = ok ? create_fullscreen_pipeline(s, s.fxaa_vertex_shader, s.compare_fxaa_shader,
+                                                                      s.fxaa_pipeline_layout, s.fxaa_render_pass)
+                                         : VK_NULL_HANDLE;
+            ok = ok && s.compare_fxaa_pipeline != VK_NULL_HANDLE;
+        }
+        s.compare_left = ok ? frames : 0u;
+        std::fprintf(stderr, "[post-compare] %s for %u frames\n", ok ? "on" : "setup FAILED", frames);
+    }
+#endif
 
     // --- Color grading ([ColorGrading]) -------------------------------------
     s.color_grading_enabled = false;
@@ -3606,6 +4768,10 @@ void destroy_backend(VulkanGeState &s) noexcept {
             grading_render_pass_info.pAttachments = &grading_attachment;
             grading_render_pass_info.subpassCount = 1u;
             grading_render_pass_info.pSubpasses = &grading_subpass;
+#if defined(VCSNX)
+            grading_render_pass_info.dependencyCount = 1u;
+            grading_render_pass_info.pDependencies = &kPassOutputRead;
+#endif
             if (vkCreateRenderPass(s.device, &grading_render_pass_info, nullptr,
                                    &s.grading_render_pass) != VK_SUCCESS) {
                 grading_ok = false;
@@ -4342,6 +5508,11 @@ void destroy_backend(VulkanGeState &s) noexcept {
 // is still the experimental, opt-in (PSPRECOMP_VULKAN_SWAPCHAIN=1) path).
 // Frees what depends on the swapchain images. The swapchain itself is replaced by the caller.
 void destroy_swapchain_targets(VulkanGeState &s) noexcept {
+#if defined(VCSNX)
+    for (VkSemaphore semaphore : s.present_frame_done)
+        if (semaphore != VK_NULL_HANDLE) vkDestroySemaphore(s.device, semaphore, nullptr);
+    s.present_frame_done.clear();
+#endif
     for (VkFramebuffer framebuffer : s.swapchain_framebuffers)
         if (framebuffer != VK_NULL_HANDLE) vkDestroyFramebuffer(s.device, framebuffer, nullptr);
     s.swapchain_framebuffers.clear();
@@ -4483,6 +5654,17 @@ void destroy_swapchain_targets(VulkanGeState &s) noexcept {
     present_render_pass_info.pAttachments = &present_attachment;
     present_render_pass_info.subpassCount = 1u;
     present_render_pass_info.pSubpasses = &present_subpass;
+#if defined(VCSNX)
+    // The image's layout change waits for the acquire semaphore's stage (final review, 2026-10-15).
+    VkSubpassDependency present_dependency{};
+    present_dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
+    present_dependency.dstSubpass = 0u;
+    present_dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    present_dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    present_dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    present_render_pass_info.dependencyCount = 1u;
+    present_render_pass_info.pDependencies = &present_dependency;
+#endif
     if (vkCreateRenderPass(s.device, &present_render_pass_info, nullptr, &s.present_render_pass) !=
         VK_SUCCESS) {
         error = "vkCreateRenderPass failed for the present pass";
@@ -4505,6 +5687,16 @@ void destroy_swapchain_targets(VulkanGeState &s) noexcept {
             return false;
         }
     }
+#if defined(VCSNX)
+    s.present_frame_done.assign(real_image_count, VK_NULL_HANDLE);
+    for (VkSemaphore &semaphore : s.present_frame_done) {
+        VkSemaphoreCreateInfo semaphore_info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        if (vkCreateSemaphore(s.device, &semaphore_info, nullptr, &semaphore) != VK_SUCCESS) {
+            error = "vkCreateSemaphore failed for a swapchain image's present";
+            return false;
+        }
+    }
+#endif
 
     return true;
 }
@@ -4596,6 +5788,12 @@ void destroy_swapchain_targets(VulkanGeState &s) noexcept {
         VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     present_pipeline_layout_info.setLayoutCount = 1u;
     present_pipeline_layout_info.pSetLayouts = &s.present_descriptor_layout;
+#if defined(VCSNX)
+    // present.frag's PresentPush: the part of the frame shown.
+    const VkPushConstantRange present_push_range{VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(PresentPush)};
+    present_pipeline_layout_info.pushConstantRangeCount = 1u;
+    present_pipeline_layout_info.pPushConstantRanges = &present_push_range;
+#endif
     if (vkCreatePipelineLayout(s.device, &present_pipeline_layout_info, nullptr,
                                &s.present_pipeline_layout) != VK_SUCCESS) {
         error = "vkCreatePipelineLayout failed for the present pass";
@@ -4702,12 +5900,14 @@ void destroy_swapchain_targets(VulkanGeState &s) noexcept {
     // skips that readback entirely, so bloom would silently do nothing if
     // left on. Force it off rather than leave a feature that quietly stops
     // working.
+#if !defined(VCSNX)  // VCSNX adds the glow on the GPU (bloom_add_render_pass): it does not need the readback
     if (s.bloom_enabled) {
         s.bloom_enabled = false;
         std::fprintf(stderr,
             "[swapchain-migration] bloom disabled: its composite is CPU-side only and this path "
             "skips the CPU readback bloom depends on\n");
     }
+#endif
 
     std::fprintf(stderr,
         "[swapchain-migration] real swapchain + present pipeline created: %ux%u format=%d "
@@ -4731,8 +5931,14 @@ void destroy_swapchain_targets(VulkanGeState &s) noexcept {
     destroy_swapchain_targets(s);
     // The frame semaphores may be left signalled by a present that failed; nothing is in flight
     // after the wait above, so replace them and clear the dependency the next render would wait on.
+#if defined(VCSNX)
+    for (VkSemaphore *semaphore : {&s.present_image_acquired, &s.present_render_finished, &s.present_color_read_done,
+                                   &s.present_acquired, &s.parked_slot.present_acquired}) {
+        if (*semaphore == VK_NULL_HANDLE) continue;  // the parked slot's, without frame overlap
+#else
     for (VkSemaphore *semaphore : {&s.present_image_acquired, &s.present_render_finished,
                                    &s.present_color_read_done}) {
+#endif
         vkDestroySemaphore(s.device, *semaphore, nullptr);
         VkSemaphoreCreateInfo semaphore_info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         vkCreateSemaphore(s.device, &semaphore_info, nullptr, semaphore);
@@ -5358,7 +6564,14 @@ bool initialize_ge_gpu_backend(std::string &error) {
     return true;
 }
 
+#if defined(VCSNX)
+void stop_render_thread() noexcept;
+#endif
+
 void shutdown_ge_gpu_backend() noexcept {
+#if defined(VCSNX)
+    stop_render_thread();  // it records and submits with what destroy_backend frees
+#endif
     vcs::texture_pipeline_shutdown();
     destroy_backend(state());
 }
@@ -5424,7 +6637,16 @@ bool ge_gpu_backend_stage_vertices(const GeGpuDrawDescriptor &,
 bool ge_gpu_backend_texture_needed(const GeGpuDrawDescriptor &draw) noexcept {
     VulkanGeState &s = state();
     if (!s.enabled || !draw.texture_enabled) return false;
-    return find_texture(s, texture_key(draw)) == s.textures.end();
+    const auto found = find_texture(s, texture_key(draw));
+    if (found == s.textures.end()) return true;
+#if defined(VCSNX)
+    // VCSNX: a VRAM texture the game rewrote since its upload is decoded and uploaded again (vram_texture.hpp).
+    if (vcsnx::vram_texture_stale(draw.texture_address, found->second.vram_signature, draw.texture_content_signature)) {
+        if (vram_refresh_wanted()) return true;
+        vram_texture_counts().stale_draws.fetch_add(1u, std::memory_order_relaxed);
+    }
+#endif
+    return false;
 }
 
 void ge_gpu_backend_prepare_texture_keys(GeGpuDrawDescriptor &draw) noexcept {
@@ -5434,6 +6656,10 @@ void ge_gpu_backend_prepare_texture_keys(GeGpuDrawDescriptor &draw) noexcept {
 }
 
 bool ge_gpu_backend_texture_signature_needed(const GeGpuDrawDescriptor &draw) noexcept {
+#if defined(VCSNX)
+    // VCSNX: VRAM textures are fingerprinted at every draw, to see when the game rewrites them.
+    if (draw.texture_enabled && vcsnx::is_vram_texture(draw.texture_address) && state().enabled) return true;
+#endif
     return ge_gpu_backend_texture_needed(draw);
 }
 
@@ -5516,17 +6742,48 @@ bool ge_gpu_backend_upload_decoded_texture(const GeGpuDrawDescriptor &draw, std:
     VulkanGeState &s = state();
     if (!s.enabled || width == 0u || height == 0u || rgba8.empty()) return false;
     const std::uint64_t key = texture_key(draw);
+#if defined(VCSNX)
+    const bool vram = vcsnx::is_vram_texture(draw.texture_address);
+#else
+    constexpr bool vram = false;
+#endif
     if (const auto found = find_texture(s, key); found != s.textures.end()) {
-        found->second.last_used_epoch = s.frame_epoch;
-        ++s.report.texture_cache_hits;
-        return true;
+#if defined(VCSNX)
+        if (vram_refresh_wanted() &&
+            vcsnx::vram_texture_stale(draw.texture_address, found->second.vram_signature,
+                                      draw.texture_content_signature)) {
+            // The game rewrote this VRAM texture: its new pixels go into the image it has (refresh_texture_in_place).
+            // Failing that, the old image is retired (a frame in flight may still draw with it, and the graveyard
+            // keeps it six finishes) and a new one made from these bytes below.
+            vram_texture_counts().refreshed.fetch_add(1u, std::memory_order_relaxed);
+            TextureEntry &entry = found->second;
+            if (entry.width == width && entry.height == height && entry.scale_shift == 0u &&
+                refresh_texture_in_place(s, entry, rgba8)) {
+                entry.vram_signature = draw.texture_content_signature;
+                entry.source_signature = vcs::texture_signature(rgba8);
+                entry.min_alpha = vcsnx::alpha::texture_min_alpha(rgba8);
+                entry.last_used_epoch = s.frame_epoch;
+                ++s.report.decoded_texture_uploads;
+                s.report.decoded_texture_bytes += static_cast<std::uint64_t>(width) * height * 4u;
+                return true;
+            }
+            texture_graveyard().retire(found->second);
+            s.textures.erase(found);
+        } else
+#endif
+        {
+            found->second.last_used_epoch = s.frame_epoch;
+            ++s.report.texture_cache_hits;
+            return true;
+        }
     }
-    // A new key whose pixels (and sampler) match an entry already resident shares that entry.
+    // A new key whose pixels (and sampler) match an entry already resident shares that entry; a VRAM texture never
+    // does, since its bytes change under the same key.
     const VkSampler sampler = get_sampler(s, draw);
     if (sampler == VK_NULL_HANDLE) return false;
     const std::uint64_t signature = vcs::texture_signature(rgba8);
     const std::uint64_t content = texture_content_key(signature, width, height, sampler);
-    if (const auto known = s.texture_content.find(content); known != s.texture_content.end()) {
+    if (const auto known = s.texture_content.find(content); !vram && known != s.texture_content.end()) {
         const auto canonical = s.textures.find(known->second);
         if (canonical != s.textures.end() && canonical->second.source_signature == signature &&
             canonical->second.sampler == sampler) {
@@ -5554,7 +6811,11 @@ bool ge_gpu_backend_upload_decoded_texture(const GeGpuDrawDescriptor &draw, std:
             return false;
         }
         flush_uploads_and_wait(s);  // the victim may be referenced by an unsubmitted upload
+#if defined(VCSNX)
+        texture_graveyard().retire(victim->second);  // a handed-over frame may still draw with it
+#else
         destroy_texture_entry(s, victim->second);
+#endif
         s.textures.erase(victim);
         ++s.report.texture_cache_evictions;
     }
@@ -5562,7 +6823,7 @@ bool ge_gpu_backend_upload_decoded_texture(const GeGpuDrawDescriptor &draw, std:
     // VCSNX: interface art (menus, the controls screen) goes up as its HD copy at once when the RAM preload holds
     // it; through the background pipeline the PSP's controls picture showed for a few frames first (the author,
     // 2026-10-14). Same entry as a swapped-in replacement: HD size, its scale shift, the original's signature.
-    if (vcsnx::hd_copy_at_upload(draw.through, vcsnx_game_playing())) {
+    if (!vram && vcsnx::hd_copy_at_upload(draw.through, vcsnx_game_playing())) {
         vcs::ReplacementTexture hd;
         TextureEntry hd_entry{};
         if (vcs::texture_replacement_now(rgba8, width, height, hd) &&
@@ -5575,6 +6836,7 @@ bool ge_gpu_backend_upload_decoded_texture(const GeGpuDrawDescriptor &draw, std:
             hd_entry.width = hd.width;
             hd_entry.height = hd.height;
             hd_entry.scale_shift = hd.scale_shift;
+            hd_entry.min_alpha = vcsnx::alpha::texture_min_alpha(std::as_bytes(std::span(hd.rgba)));
             hd_entry.last_used_epoch = s.frame_epoch;
             s.replaced_bytes += std::uint64_t{hd.width} * hd.height * 4u * 4u / 3u;
             s.textures.emplace(key, hd_entry);
@@ -5596,6 +6858,13 @@ bool ge_gpu_backend_upload_decoded_texture(const GeGpuDrawDescriptor &draw, std:
     }
     entry.sampler = sampler;
     entry.source_signature = signature;
+#if defined(VCSNX)
+    entry.min_alpha = vcsnx::alpha::texture_min_alpha(rgba8);
+    if (vram) {
+        entry.vram_signature = draw.texture_content_signature;
+        vram_texture_counts().images_made.fetch_add(1u, std::memory_order_relaxed);
+    }
+#endif
     // Hand the decoded texture to the background pipeline (dump / replacement /
     // upscale); a finished result is swapped in at a later frame boundary.
     std::uint32_t usage = 0u;
@@ -5606,11 +6875,11 @@ bool ge_gpu_backend_upload_decoded_texture(const GeGpuDrawDescriptor &draw, std:
     if (draw.depth_write_enabled) usage |= vcs::kUsageDepthWrite;
     if ((draw.texture_function & 7u) == 3u) usage |= vcs::kUsageReplace;
     if ((draw.texture_function & 7u) == 4u) usage |= vcs::kUsageAdd;
-    vcs::texture_pipeline_submit(key, rgba8, width, height, usage);
+    if (!vram) vcs::texture_pipeline_submit(key, rgba8, width, height, usage);  // VRAM bytes are not art to replace
     entry.last_used_epoch = s.frame_epoch;
     s.textures.emplace(key, entry);
     if (s.texture_content.size() > 100000u) s.texture_content.clear();
-    s.texture_content[content] = key;
+    if (!vram) s.texture_content[content] = key;
     ++s.report.texture_images_created;
     ++s.report.decoded_texture_uploads;
     s.report.decoded_texture_bytes += static_cast<std::uint64_t>(width) * height * 4u;
@@ -5642,6 +6911,45 @@ bool ge_gpu_backend_upload_decoded_texture_chain_packed(const GeGpuDrawDescripto
 
 bool ge_gpu_backend_copy_last_texture_rgba(std::span<std::byte>) noexcept { return false; }
 
+#if defined(VCSNX)
+// The [no-discard] counters (platform/switch/no_discard_stats.hpp), one for the whole backend.
+vcsnx::NoDiscardStats &no_discard_stats() noexcept {
+    static vcsnx::NoDiscardStats stats;
+    return stats;
+}
+
+// VCSNX (docs/superpowers/specs/2026-10-17-no-discard-design.md §3.2): true when the draw's alpha test can never
+// discard, so it may take psp_ge.frag without its discard. scan_vertices() returns the smallest vertex alpha the
+// vertex shader outputs; it only runs when the test is on.
+template <typename Scan>
+[[nodiscard]] bool draw_never_discards(const VulkanGeState &s, const GeGpuDrawDescriptor &draw,
+                                       std::uint8_t texture_min_alpha, Scan &&scan_vertices) noexcept {
+    if (!s.no_discard_enabled) {
+        no_discard_stats().count_draw(draw.alpha_test_enabled, false, 0u);
+        return false;
+    }
+    vcsnx::alpha::AlphaTestInputs in;
+    in.test_enabled = draw.alpha_test_enabled;
+    in.function = draw.alpha_function;
+    in.reference = draw.alpha_reference;
+    in.mask = draw.alpha_mask;
+    in.textured = draw.texture_enabled;
+    in.texture_function = draw.texture_function;
+    in.use_alpha = draw.texture_use_alpha;
+    in.texture_min_alpha = texture_min_alpha;
+    std::uint64_t scan_ns = 0u;
+    if (in.test_enabled) {
+        const auto begin = std::chrono::steady_clock::now();
+        in.vertex_min_alpha = scan_vertices();
+        scan_ns = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count());
+    }
+    const bool never = vcsnx::alpha::alpha_test_never_fails(in);
+    no_discard_stats().count_draw(in.test_enabled, never, scan_ns);
+    return never;
+}
+#endif
+
 void ge_gpu_backend_accumulate_color_triangles(
     const GeGpuDrawDescriptor &draw, std::span<const GeGpuVertex> triangle_vertices) noexcept {
     VulkanGeState &s = state();
@@ -5650,6 +6958,7 @@ void ge_gpu_backend_accumulate_color_triangles(
     if (draw.scissor_x1 < draw.scissor_x0 || draw.scissor_y1 < draw.scissor_y0) return;
 
     VkDescriptorSet descriptor = s.dummy_texture.descriptor;
+    std::uint8_t texture_min_alpha = 255u;
     if (draw.texture_enabled) {
         const auto found = find_texture(s, texture_key(draw));
         if (found == s.textures.end()) {
@@ -5660,10 +6969,20 @@ void ge_gpu_backend_accumulate_color_triangles(
             return;
         }
         descriptor = found->second.descriptor;
+        texture_min_alpha = found->second.min_alpha;
         ++s.report.textured_game_draw_calls;
     }
 
-    const VkPipeline pipeline = get_pipeline(s, draw);
+    bool no_discard = false;
+#if defined(VCSNX)
+    no_discard = draw_never_discards(s, draw, texture_min_alpha, [&] {
+        return vcsnx::alpha::lit_min_alpha(
+            vcsnx::alpha::alpha_range_of_bytes(std::as_bytes(triangle_vertices), sizeof(GeGpuVertex),
+                                               offsetof(GeGpuVertex, rgba) + 3u),
+            false, 1.0f, 0.0f);
+    });
+#endif
+    const VkPipeline pipeline = get_pipeline(s, draw, no_discard);
     if (pipeline == VK_NULL_HANDLE) {
         ++s.report.rejected_gpu_draws;
         return;
@@ -5881,11 +7200,12 @@ void fold_texture_size_into_uv(HwTransformPushConstants &pc, const GeGpuDrawDesc
 // does when the renderer hasn't decoded it yet) and finds/creates this
 // vblank's bucket for the draw's target address.
 [[nodiscard]] bool prepare_hw_batch_target(VulkanGeState &s, const GeGpuDrawDescriptor &draw,
-                                           VkDescriptorSet &descriptor,
+                                           VkDescriptorSet &descriptor, std::uint8_t &texture_min_alpha,
                                            VulkanGeState::FrameBucket *&bucket) noexcept {
     if (!s.enabled) return false;
     if (draw.scissor_x1 < draw.scissor_x0 || draw.scissor_y1 < draw.scissor_y0) return false;
     descriptor = s.dummy_texture.descriptor;
+    texture_min_alpha = 255u;
     if (draw.texture_enabled) {
         const auto found = find_texture(s, texture_key(draw));
         if (found == s.textures.end()) {
@@ -5893,6 +7213,7 @@ void fold_texture_size_into_uv(HwTransformPushConstants &pc, const GeGpuDrawDesc
             return false;
         }
         descriptor = found->second.descriptor;
+        texture_min_alpha = found->second.min_alpha;
         ++s.report.textured_game_draw_calls;
     }
     const std::uint32_t address = draw.framebuffer_address & 0x001FFFF0u;
@@ -5919,12 +7240,21 @@ void ge_gpu_backend_accumulate_hardware_triangles(
 
     VkDescriptorSet descriptor{};
     VulkanGeState::FrameBucket *bucket = nullptr;
-    if (!prepare_hw_batch_target(s, draw, descriptor, bucket)) return;
+    std::uint8_t texture_min_alpha = 255u;
+    if (!prepare_hw_batch_target(s, draw, descriptor, texture_min_alpha, bucket)) return;
 
+    bool no_discard = false;
+#if defined(VCSNX)
+    no_discard = draw_never_discards(s, draw, texture_min_alpha, [&] {
+        return vcsnx::alpha::lit_min_alpha(
+            vcsnx::alpha::alpha_range_of_bytes(std::as_bytes(vertices), sizeof(GeGpuVertex), offsetof(GeGpuVertex, rgba) + 3u),
+            transform.vertex_color_affine, transform.vertex_color_mul[3], transform.vertex_color_add[3]);
+    });
+#endif
     const VkPipeline pipeline = get_hw_pipeline(s, draw, /*packed_0115=*/false,
                                                 transform.cull_enabled,
                                                 transform.accept_counter_clockwise,
-                                                transform.primitive == 4u);
+                                                transform.primitive == 4u, no_discard);
     if (pipeline == VK_NULL_HANDLE) {
         ++s.report.rejected_gpu_draws;
         return;
@@ -6004,12 +7334,21 @@ bool ge_gpu_backend_accumulate_hardware_packed_0115(
 
     VkDescriptorSet descriptor{};
     VulkanGeState::FrameBucket *bucket = nullptr;
-    if (!prepare_hw_batch_target(s, draw, descriptor, bucket)) return false;
+    std::uint8_t texture_min_alpha = 255u;
+    if (!prepare_hw_batch_target(s, draw, descriptor, texture_min_alpha, bucket)) return false;
 
+    bool no_discard = false;
+#if defined(VCSNX)
+    no_discard = draw_never_discards(s, draw, texture_min_alpha, [&] {
+        return vcsnx::alpha::lit_min_alpha(
+            vcsnx::alpha::alpha_range_of_5551(packed_vertices, kPackedStride, offsetof(Packed0115Vertex, color5551)),
+            transform.vertex_color_affine, transform.vertex_color_mul[3], transform.vertex_color_add[3]);
+    });
+#endif
     const VkPipeline pipeline = get_hw_pipeline(s, draw, /*packed_0115=*/true,
                                                 transform.cull_enabled,
                                                 transform.accept_counter_clockwise,
-                                                transform.primitive == 4u);
+                                                transform.primitive == 4u, no_discard);
     if (pipeline == VK_NULL_HANDLE) {
         ++s.report.rejected_gpu_draws;
         return false;
@@ -6087,6 +7426,21 @@ bool ge_gpu_backend_accumulate_hardware_packed_0115(
     return true;
 }
 
+#if defined(VCSNX)
+// VCSNX: lets the window go: swapchain, its targets and the surface (final review 2026-10-15: a setup that failed
+// halfway kept the window connected, so SDL could not take it back).
+static void release_native_window(VulkanGeState &s) noexcept {
+    vkDeviceWaitIdle(s.device);
+    destroy_swapchain_targets(s);
+    if (s.swapchain != VK_NULL_HANDLE) vkDestroySwapchainKHR(s.device, s.swapchain, nullptr);
+    s.swapchain = VK_NULL_HANDLE;
+    if (s.diagnostic_surface != VK_NULL_HANDLE) vkDestroySurfaceKHR(s.instance, s.diagnostic_surface, nullptr);
+    s.diagnostic_surface = VK_NULL_HANDLE;
+    s.diagnostic_native_window = nullptr;
+    s.swapchain_migration_enabled = false;
+}
+#endif
+
 void ge_gpu_backend_set_native_window(void *native_window) noexcept {
     VulkanGeState &s = state();
     if (!s.enabled || native_window == nullptr) return;
@@ -6122,6 +7476,9 @@ void ge_gpu_backend_set_native_window(void *native_window) noexcept {
         std::fprintf(stderr,
             "[swapchain] the graphics queue cannot present to this window -- staying on the CPU "
             "readback present path\n");
+#if defined(VCSNX)
+        release_native_window(s);
+#endif
         s.swapchain_migration_enabled = false;
         return;
     }
@@ -6140,8 +7497,38 @@ void ge_gpu_backend_set_native_window(void *native_window) noexcept {
         std::fprintf(stderr,
             "[swapchain] swapchain/present pipeline creation failed (%s) -- staying on the CPU "
             "readback present path\n", swapchain_error.c_str());
+#if defined(VCSNX)
+        release_native_window(s);
+#endif
         s.swapchain_migration_enabled = false;
     }
+#if defined(VCSNX)
+    // Each frame slot acquires its swapchain image with its own semaphore (spec 2026-10-15 §2.3).
+    if (s.swapchain_migration_enabled && s.swapchain != VK_NULL_HANDLE) {
+        VkSemaphoreCreateInfo semaphore_info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        fence_info.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        allocate.commandPool = s.command_pool;
+        allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocate.commandBufferCount = 1u;
+        const auto make = [&](VkSemaphore &acquired, VkCommandBuffer &cmd, VkFence &fence) {
+            return vkCreateSemaphore(s.device, &semaphore_info, nullptr, &acquired) == VK_SUCCESS &&
+                   vkAllocateCommandBuffers(s.device, &allocate, &cmd) == VK_SUCCESS &&
+                   vkCreateFence(s.device, &fence_info, nullptr, &fence) == VK_SUCCESS;
+        };
+        bool ok = make(s.present_acquired, s.present_cb, s.present_cb_fence);
+        if (s.overlap)
+            ok = ok && make(s.parked_slot.present_acquired, s.parked_slot.present_cb, s.parked_slot.present_cb_fence);
+        if (!ok) {
+            std::fprintf(stderr, "[swapchain] no present resources -- staying on the CPU readback present path\n");
+            release_native_window(s);
+        } else {
+            std::fprintf(stderr, "[swapchain] %s: frames are presented in their own recording\n",
+                         vkplat::platform_name());
+        }
+    }
+#endif
 }
 
 bool ge_gpu_backend_is_vulkan() noexcept { return true; }
@@ -6235,7 +7622,8 @@ UploadBatch &upload_batch() {
 
 namespace {
 void record_texture_upload(VkCommandBuffer cmd, VkImage image, VkBuffer staging, VkDeviceSize offset,
-                           std::uint32_t width, std::uint32_t height, std::uint32_t mip_levels) noexcept {
+                           std::uint32_t width, std::uint32_t height, std::uint32_t mip_levels,
+                           VkPipelineStageFlags wait_stage) noexcept {
     const auto barrier = [&](std::uint32_t level, VkImageLayout from, VkImageLayout to,
                              VkAccessFlags src_access, VkAccessFlags dst_access,
                              VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage) {
@@ -6259,8 +7647,7 @@ void record_texture_upload(VkCommandBuffer cmd, VkImage image, VkBuffer staging,
     all.image = image;
     all.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, mip_levels, 0u, 1u};
     all.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
-                         nullptr, 0, nullptr, 1, &all);
+    vkCmdPipelineBarrier(cmd, wait_stage, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &all);
     VkBufferImageCopy region{};
     region.bufferOffset = offset;
     region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -6350,8 +7737,14 @@ void finalize_upload_batch(VulkanGeState &s, UploadBatch &b, bool gpu_ok) noexce
 
 void apply_texture_replacements(VulkanGeState &s) noexcept {
     UploadBatch &b = upload_batch();
+#if defined(VCSNX)
+    for (TextureEntry &old : b.retired) texture_graveyard().retire(old);
+    b.retired.clear();
+    texture_graveyard().tick([&s](TextureEntry &old) { destroy_texture_entry(s, old); });
+#else
     for (TextureEntry &old : b.retired) destroy_texture_entry(s, old);
     b.retired.clear();
+#endif
     if (b.broken) return;
     if (b.in_flight) {
         if (vkGetFenceStatus(s.device, b.fence) == VK_NOT_READY) return;
@@ -6439,6 +7832,11 @@ void apply_texture_replacements(VulkanGeState &s) noexcept {
         fresh.width = r.texture.width;
         fresh.height = r.texture.height;
         fresh.scale_shift = r.texture.scale_shift;
+        fresh.mip_levels = item.mip_levels;
+#if defined(VCSNX)
+        fresh.min_alpha = vcsnx::alpha::texture_min_alpha(
+            std::as_bytes(std::span(r.texture.rgba)).first(static_cast<std::size_t>(byte_size)));
+#endif
         s.replaced_bytes += estimated_bytes;
         if (b.cmd == VK_NULL_HANDLE) {
             b.cmd = begin_one_shot(s);
@@ -6446,7 +7844,7 @@ void apply_texture_replacements(VulkanGeState &s) noexcept {
         }
         std::memcpy(b.staging_ptr + used, r.texture.rgba.data(), static_cast<std::size_t>(byte_size));
         record_texture_upload(b.cmd, fresh.image, b.staging, used, r.texture.width, r.texture.height,
-                              item.mip_levels);
+                              item.mip_levels, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
         used += (byte_size + 15u) & ~VkDeviceSize{15u};
         b.items.push_back(std::move(item));
     }
@@ -6476,8 +7874,118 @@ vcsnx::PresentPhaseSample &present_phase_sample() noexcept {
 }
 // When the frame now in flight was submitted (present phases: since_submit).
 std::chrono::steady_clock::time_point &frame_submit_time() noexcept {
-    static std::chrono::steady_clock::time_point time;
-    return time;
+    return state().frame_submit_time;  // per frame slot
+}
+// The frame in flight for the GPU phases (gpu_phases.hpp): its submit, whether its uploads went with stamps, and
+// when a wait for its fence returned. Its ticks are read when it is collected.
+vcsnx::GpuFrameTimes &gpu_frame_in_flight() noexcept {
+    return state().gpu_frame;  // per frame slot
+}
+long long steady_ns() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+// Before the scene's render pass: whether this frame is the one stamped, then its queries reset and the first stamp.
+void begin_draw_profile(VulkanGeState &s, std::uint64_t vblank) noexcept {
+    DrawProfile &p = draw_profile();
+    p.recording = false;
+    if (!gpu_draws_on() || !s.timestamps_supported || p.awaiting) return;
+    const long long now_ms = steady_ns() / 1'000'000;
+    if (now_ms - p.last_ms < 10'000) return;
+    if (p.pool == VK_NULL_HANDLE) {
+        VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        info.queryCount = static_cast<std::uint32_t>(vcsnx::kMaxProfiledDraws) + 1u;
+        if (vkCreateQueryPool(s.device, &info, nullptr, &p.pool) != VK_SUCCESS) return;
+        VkQueryPoolCreateInfo occlusion{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        occlusion.queryType = VK_QUERY_TYPE_OCCLUSION;
+        occlusion.queryCount = static_cast<std::uint32_t>(vcsnx::kMaxProfiledDraws);
+        if (vkCreateQueryPool(s.device, &occlusion, nullptr, &p.occlusion) != VK_SUCCESS) p.occlusion = VK_NULL_HANDLE;
+    }
+    p.last_ms = now_ms;
+    p.vblank = vblank;
+    p.draws.clear();
+    p.pipeline_keys.clear();
+    for (const auto &[key, pipeline] : s.pipelines) p.pipeline_keys[pipeline] = key;
+    for (const auto &[key, pipeline] : s.hw_pipelines) p.pipeline_keys[pipeline] = key & 0xFFFu;
+    p.texture_sizes.clear();
+    for (const auto &[key, entry] : s.textures) p.texture_sizes[entry.descriptor] = {entry.width, entry.height};
+    vkCmdResetQueryPool(s.command_buffer, p.pool, 0u, static_cast<std::uint32_t>(vcsnx::kMaxProfiledDraws) + 1u);
+    if (p.occlusion != VK_NULL_HANDLE)
+        vkCmdResetQueryPool(s.command_buffer, p.occlusion, 0u, static_cast<std::uint32_t>(vcsnx::kMaxProfiledDraws));
+    p.query_open = false;
+    vkCmdWriteTimestamp(s.command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, p.pool, 0u);
+    p.stamps = 1u;
+    p.recording = true;
+}
+// Before one draw of the stamped scene: its occlusion query, which counts the pixels it writes.
+void begin_draw_query(VulkanGeState &s) noexcept {
+    DrawProfile &p = draw_profile();
+    if (!p.recording || p.occlusion == VK_NULL_HANDLE || p.draws.size() >= vcsnx::kMaxProfiledDraws) return;
+    vkCmdBeginQuery(s.command_buffer, p.occlusion, static_cast<std::uint32_t>(p.draws.size()),
+                    s.precise_occlusion ? VK_QUERY_CONTROL_PRECISE_BIT : 0u);
+    p.query_open = true;
+}
+// After one draw of the stamped scene.
+void note_draw(VulkanGeState &s, char kind, std::uint32_t vertices, VkPipeline pipeline, VkDescriptorSet descriptor,
+               const std::array<std::int32_t, 4> &scissor, bool world = false, bool alpha_test = false) noexcept {
+    DrawProfile &p = draw_profile();
+    if (!p.recording || p.draws.size() >= vcsnx::kMaxProfiledDraws) return;
+    if (p.query_open) {
+        vkCmdEndQuery(s.command_buffer, p.occlusion, static_cast<std::uint32_t>(p.draws.size()));
+        p.query_open = false;
+    }
+    vkCmdWriteTimestamp(s.command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, p.pool, p.stamps++);
+    vcsnx::DrawSample d;
+    d.kind = kind;
+    d.vertices = vertices;
+    d.world = world;
+    d.alpha_test = alpha_test;
+    if (const auto found = p.pipeline_keys.find(pipeline); found != p.pipeline_keys.end())
+        d.pipeline_key = static_cast<std::uint32_t>(found->second);
+    if (const auto found = p.texture_sizes.find(descriptor); found != p.texture_sizes.end()) {
+        d.texture_width = found->second.first;
+        d.texture_height = found->second.second;
+    }
+    const long long w = std::max(0, scissor[2] - scissor[0] + 1);
+    const long long h = std::max(0, scissor[3] - scissor[1] + 1);
+    d.scissor_permille = static_cast<std::uint32_t>(std::min<long long>(9999, w * h * 1000 / (480 * 272)));
+    p.draws.push_back(d);
+}
+// After the scene's render pass.
+void end_draw_profile() noexcept {
+    DrawProfile &p = draw_profile();
+    if (!p.recording) return;
+    p.recording = false;
+    p.awaiting = !p.draws.empty();
+}
+// At the collect of the frame in flight: the stamped frame's report.
+void collect_draw_profile(VulkanGeState &s) noexcept {
+    DrawProfile &p = draw_profile();
+    if (!p.awaiting || s.pending_vblank < p.vblank) return;
+    p.awaiting = false;
+    if (s.pending_vblank != p.vblank) return;  // that frame was never submitted
+    std::vector<std::uint64_t> ticks(p.draws.size() + 1u);
+    if (vkGetQueryPoolResults(s.device, p.pool, 0u, static_cast<std::uint32_t>(ticks.size()),
+                              ticks.size() * sizeof(std::uint64_t), ticks.data(), sizeof(std::uint64_t),
+                              VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+        return;
+    std::vector<std::uint64_t> samples(p.draws.size());
+    if (p.occlusion != VK_NULL_HANDLE &&
+        vkGetQueryPoolResults(s.device, p.occlusion, 0u, static_cast<std::uint32_t>(samples.size()),
+                              samples.size() * sizeof(std::uint64_t), samples.data(), sizeof(std::uint64_t),
+                              VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        for (std::size_t i = 0; i < samples.size(); ++i) p.draws[i].samples = samples[i];
+    }
+    for (const std::string &line : vcsnx::gpu_draw_report(p.draws, ticks, s.timestamp_period_ns, 25u))
+        std::fprintf(stderr, "%s\n", line.c_str());
+}
+// Waits for the frame in flight. When it was not done yet, the wait's return is when the CPU saw it done.
+void wait_for_frame_fence(VulkanGeState &s) noexcept {
+    const bool track = present_phases_enabled() && gpu_frame_in_flight().seen_ns == 0;
+    const bool done = track && vkGetFenceStatus(s.device, s.fence) == VK_SUCCESS;
+    vkWaitForFences(s.device, 1, &s.fence, VK_TRUE, 5'000'000'000ull);
+    if (track && !done) gpu_frame_in_flight().seen_ns = steady_ns();
 }
 double ms_since(std::chrono::steady_clock::time_point start) noexcept {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -6497,52 +8005,148 @@ bool defer_enabled() noexcept {
 #if defined(VCSNX)
 // Whether this vblank brings anything to draw (vcsnx::batch_draws): the game's composition of the frame into
 // the displayed buffer, on the vblank after it, does not.
-static bool frame_has_drawing(const VulkanGeState &s) noexcept {
-    for (const VulkanGeState::FrameBucket &bucket : s.frame_buckets) {
+static bool frame_has_drawing(const decltype(VulkanGeState::frame_buckets) &buckets) noexcept {
+    for (const VulkanGeState::FrameBucket &bucket : buckets) {
         if (!bucket.hw_batches.empty()) return true;
         for (const Batch &batch : bucket.batches)
             if (vcsnx::batch_draws(batch.clear_mode, batch.sampled_vram_address, bucket.address)) return true;
     }
     return false;
 }
+static bool frame_has_drawing(const VulkanGeState &s) noexcept { return frame_has_drawing(s.frame_buckets); }
 #endif
 
-static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
-    VulkanGeState &s = state();
-    if (!s.enabled) return false;
+// Step 1: collect whatever the *previous* call submitted, if anything.
+// This wait is normally instant -- a full vblank of guest CPU work
+// (game logic, CPU rasterization elsewhere, audio, present) has
+// elapsed since that submission went in, so the GPU has almost
+// certainly finished already. Overlapping this frame's GPU work with
+// the guest's own next vblank of CPU work is the entire point: this
+// function used to submit and then block on the fence immediately
+// afterward, every single vblank, so the CPU sat completely idle for
+// the GPU's whole render+readback time on top of the guest's own
+// per-vblank cost. That was the single biggest cost in this backend.
 #if defined(VCSNX)
-    present_frame_deferred() = false;
-    // VCSNX_DEBUG_DEFER_ALWAYS=1 treats the previous frame as unfinished, so a fast GPU (the Mac) still
-    // exercises the deferred path.
-    static const bool defer_always = std::getenv("VCSNX_DEBUG_DEFER_ALWAYS") != nullptr;
-    if (defer_enabled() &&
-        vcsnx::defer_previous_frame(s.submission_pending, frame_has_drawing(s),
-                                    !defer_always && s.submission_pending &&
-                                        vkGetFenceStatus(s.device, s.fence) == VK_SUCCESS)) {
-        present_frame_deferred() = true;  // collected on a later vblank; the window keeps its picture
-        return false;
+// VCSNX: the collected frame's per-draw profile (VCSNX_GPU_DRAWS) and GPU phases (VCSNX_PRESENT_PHASES), whether it was
+// read back or presented in its own recording.
+static void collect_frame_diagnostics(VulkanGeState &s, std::chrono::steady_clock::time_point readback_start) noexcept {
+    if (s.discard_check && s.check_counter != nullptr) {
+        const std::uint32_t failed = *s.check_counter;
+        if (failed != 0u && s.check_seen == 0u)
+            std::fprintf(stderr, "[discard-check] first failure by vblank %llu\n",
+                         static_cast<unsigned long long>(s.pending_vblank));
+        s.check_seen = failed;
+        const long long now_ms = steady_ns() / 1'000'000;
+        if (now_ms - s.check_report_ms >= 10'000) {
+            s.check_report_ms = now_ms;
+            std::fprintf(stderr, "[discard-check] failed=%u\n", failed);
+        }
     }
+    if (s.compare_pending && s.pending_vblank >= s.compare_vblank) {
+        s.compare_pending = false;
+    }
+    if (!s.compare_pending && s.compare_vblank != 0u && s.pending_vblank == s.compare_vblank) {
+        s.compare_vblank = 0u;
+        void *mapped = nullptr;
+        const std::size_t glow_bytes = static_cast<std::size_t>(s.bloom_width) * s.bloom_height * 4u;
+        const std::size_t frame_bytes = static_cast<std::size_t>(s.width) * s.height * 4u;
+        if (vkMapMemory(s.device, s.compare_memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS) {
+            const auto *bytes = static_cast<const std::uint8_t *>(mapped);
+            const auto worst = [](const std::uint8_t *a, const std::uint8_t *b, std::size_t n, std::size_t &at) {
+                int w = 0;
+                for (std::size_t i = 0; i < n; ++i) {
+                    if (i % 4u == 3u) continue;
+                    const int d = std::abs(static_cast<int>(a[i]) - static_cast<int>(b[i]));
+                    if (d > w) {
+                        w = d;
+                        at = i / 4u;
+                    }
+                }
+                return w;
+            };
+            std::size_t glow_at = 0, fxaa_at = 0;
+            const int glow = worst(bytes, bytes + glow_bytes, glow_bytes, glow_at);
+            const int fxaa = worst(bytes + 2u * glow_bytes, bytes + 2u * glow_bytes + frame_bytes, frame_bytes, fxaa_at);
+            vkUnmapMemory(s.device, s.compare_memory);
+            s.compare_glow_max = std::max(s.compare_glow_max, glow);
+            s.compare_fxaa_max = std::max(s.compare_fxaa_max, fxaa);
+            ++s.compared_frames;
+            --s.compare_left;
+            std::fprintf(stderr, "[post-compare] frames=%llu glow_max=%d fxaa_max=%d\n",
+                         static_cast<unsigned long long>(s.compared_frames), s.compare_glow_max, s.compare_fxaa_max);
+            if (glow > 1 || fxaa != 0) {
+                // Both glows as PPM next to the executable, and the worst pixel's neighbourhood, for the post-mortem.
+                const auto dump = [&](const char *name, const std::uint8_t *rgba) {
+                    if (std::FILE *out = std::fopen(name, "wb")) {
+                        std::fprintf(out, "P6 %u %u 255\n", s.bloom_width, s.bloom_height);
+                        for (std::size_t i = 0; i < glow_bytes; i += 4u) std::fwrite(rgba + i, 1, 3, out);
+                        std::fclose(out);
+                    }
+                };
+                dump("post-compare-glow-new.ppm", bytes);
+                dump("post-compare-glow-old.ppm", bytes + glow_bytes);
+                if (std::FILE *out = std::fopen("post-compare-frame.ppm", "wb")) {
+                    const std::uint8_t *frame = bytes + 2u * glow_bytes + 2u * frame_bytes;
+                    std::fprintf(out, "P6 %u %u 255\n", s.width, s.height);
+                    for (std::size_t i = 0; i < frame_bytes; i += 4u) std::fwrite(frame + i, 1, 3, out);
+                    std::fclose(out);
+                }
+                const std::size_t gx = glow_at % s.bloom_width, gy = glow_at / s.bloom_width;
+                for (std::size_t y = gy > 2u ? gy - 2u : 0u; y <= std::min<std::size_t>(gy + 2u, s.bloom_height - 1u); ++y)
+                    for (std::size_t x = gx > 2u ? gx - 2u : 0u; x <= std::min<std::size_t>(gx + 2u, s.bloom_width - 1u);
+                         ++x) {
+                        const std::size_t i = (y * s.bloom_width + x) * 4u;
+                        std::fprintf(stderr, "[post-compare] glow (%zu, %zu) new %u %u %u old %u %u %u\n", x, y,
+                                     bytes[i], bytes[i + 1], bytes[i + 2], bytes[glow_bytes + i],
+                                     bytes[glow_bytes + i + 1], bytes[glow_bytes + i + 2]);
+                    }
+                std::fprintf(stderr, "[post-compare] FAILED: glow %d at glow pixel (%zu, %zu), fxaa %d at (%zu, %zu)\n",
+                             glow, glow_at % s.bloom_width, glow_at / s.bloom_width, fxaa, fxaa_at % s.width,
+                             fxaa_at / s.width);
+                std::abort();
+            }
+        }
+    }
+    collect_draw_profile(s);
+    if (!present_phases_enabled()) return;
+    vcsnx::PresentPhaseSample &sample = present_phase_sample();
+    sample.readback_ms = ms_since(readback_start);
+    sample.record_ms = s.pending_cpu_record_us / 1000.0;
+    vcsnx::GpuFrameTimes &frame = gpu_frame_in_flight();
+    auto &ticks = frame.ticks;
+    if (s.timestamps_supported &&
+        vkGetQueryPoolResults(s.device, s.timestamp_pool, s.stamp_base, kFrameStamps,
+                              kFrameStamps * sizeof(std::uint64_t), ticks.data(), sizeof(std::uint64_t),
+                              VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        sample.gpu_ms = static_cast<double>(ticks[vcsnx::kStampEnd] - ticks[vcsnx::kStampBegin]) *
+                        static_cast<double>(s.timestamp_period_ns) / 1'000'000.0;
+        frame.upload = s.upload_pair >= 0 &&
+            vkGetQueryPoolResults(s.device, s.timestamp_pool, upload_stamp(s.upload_pair, false), 2u,
+                                  2u * sizeof(std::uint64_t), &ticks[vcsnx::kStampUploadBegin], sizeof(std::uint64_t),
+                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS;
+        static vcsnx::GpuPhases gpu_phases(s.timestamp_period_ns);
+        gpu_phases.add(frame);
+        const long long now_ms = steady_ns() / 1'000'000;
+        no_discard_stats().count_frame();
+        if (const auto line = gpu_phases.take_report_if_due(now_ms)) {
+            std::fprintf(stderr, "%s\n", line->c_str());
+            std::fprintf(stderr, "%s\n", vcsnx::no_discard_report(no_discard_stats().take()).c_str());
+            std::fprintf(stderr, "[vram-tex] refreshed=%llu images_made=%llu stale_draws=%llu%s\n",
+                         static_cast<unsigned long long>(vram_texture_counts().refreshed.exchange(0u)),
+                         static_cast<unsigned long long>(vram_texture_counts().images_made.exchange(0u)),
+                         static_cast<unsigned long long>(vram_texture_counts().stale_draws.exchange(0u)),
+                         vram_refresh_wanted() ? "" : " (VCSNX_VRAM_REFRESH=0)");
+        }
+        static vcsnx::GpuPostPhases post_phases(s.timestamp_period_ns);
+        post_phases.add(frame);
+        if (const auto line = post_phases.take_report_if_due(now_ms)) std::fprintf(stderr, "%s\n", line->c_str());
+    }
+    frame = {};
+}
 #endif
 
-    // Texture LRU epoch for this frame's worth of accumulated draws (see
-    // upload_decoded_texture()'s eviction loop). vblank is already a
-    // monotonically increasing per-frame counter, so it doubles as the
-    // epoch directly -- no separate counter needed.
-    s.frame_epoch = vblank;
-    s.swapchain_presented_this_call = false;
-
+static bool collect_in_flight_frame(VulkanGeState &s) noexcept {
     bool produced_frame = false;
-
-    // Step 1: collect whatever the *previous* call submitted, if anything.
-    // This wait is normally instant -- a full vblank of guest CPU work
-    // (game logic, CPU rasterization elsewhere, audio, present) has
-    // elapsed since that submission went in, so the GPU has almost
-    // certainly finished already. Overlapping this frame's GPU work with
-    // the guest's own next vblank of CPU work is the entire point: this
-    // function used to submit and then block on the fence immediately
-    // afterward, every single vblank, so the CPU sat completely idle for
-    // the GPU's whole render+readback time on top of the guest's own
-    // per-vblank cost. That was the single biggest cost in this backend.
     if (s.submission_pending) {
         s.submission_pending = false;
 #if defined(VCSNX)
@@ -6555,8 +8159,27 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
 #endif
         if (vkWaitForFences(s.device, 1, &s.fence, VK_TRUE, 5'000'000'000ull) == VK_SUCCESS) {
 #if defined(VCSNX)
-            if (present_phases_enabled()) present_phase_sample().fence_ms = ms_since(fence_start);
+            if (present_phases_enabled()) {
+                present_phase_sample().fence_ms = ms_since(fence_start);
+                if (!present_phase_sample().ready && gpu_frame_in_flight().seen_ns == 0)
+                    gpu_frame_in_flight().seen_ns = steady_ns();
+            }
 #endif
+#if defined(VCSNX)
+            // VCSNX: the frame was drawn into a swapchain image in its own recording and presented after its submit
+            // (spec 2026-10-15 §2.3); only the reflections' small copy comes back to the CPU.
+            if (s.swapchain_migration_enabled && s.swapchain != VK_NULL_HANDLE) {
+                collect_reflection_source(s);
+                collect_frame_diagnostics(s, std::chrono::steady_clock::now());
+                s.frame_valid = false;
+                ++s.report.game_frames;
+                s.report.game_frame_vblank = s.pending_vblank;
+                s.report.presented_framebuffer_target = s.pending_target_address;
+                s.swapchain_presented_this_call = s.pending_presented;
+                s.pending_presented = false;
+                produced_frame = true;
+            }
+#else
             // Native-swapchain present path: color_image from the
             // submission just fence-waited above is now guaranteed
             // GPU-complete (same guarantee the CPU readback below relies
@@ -6647,6 +8270,11 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
                                                 VK_PIPELINE_BIND_POINT_GRAPHICS,
                                                 s.present_pipeline_layout, 0, 1,
                                                 &s.present_descriptor_set, 0, nullptr);
+#if defined(VCSNX)
+                        const PresentPush frame_push = present_push();
+                        vkCmdPushConstants(s.present_command_buffer, s.present_pipeline_layout,
+                                           VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(frame_push), &frame_push);
+#endif
                         vkCmdDraw(s.present_command_buffer, 3u, 1u, 0u, 0u);
                         vkCmdEndRenderPass(s.present_command_buffer);
 
@@ -6698,41 +8326,51 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
                 s.report.presented_framebuffer_target = s.pending_target_address;
                 produced_frame = true;
             }
+#endif
             if (!(s.swapchain_migration_enabled && s.swapchain != VK_NULL_HANDLE)) {
 #if defined(VCSNX)
             const auto readback_start = std::chrono::steady_clock::now();
 #endif
             void *mapped = nullptr;
-            if (vkMapMemory(s.device, s.readback_memory, 0, s.readback_capacity, 0, &mapped) ==
-                VK_SUCCESS) {
 #if defined(VCSNX)
+            // VCSNX: with the readback ring the frame stays where the GPU put it (readback_ring.hpp): no copy here.
+            const bool ringed = s.readback_ring && s.readback_recorded >= 0;
+            if (ringed ||
+                vkMapMemory(s.device, s.readback_memory, 0, s.readback_capacity, 0, &mapped) == VK_SUCCESS) {
+                const VkDeviceMemory frame_memory =
+                    ringed ? s.readback_slots[static_cast<std::size_t>(s.readback_recorded)].memory : s.readback_memory;
                 if (!s.readback_coherent) {
                     VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
-                    range.memory = s.readback_memory;
+                    range.memory = frame_memory;
                     range.size = VK_WHOLE_SIZE;
                     vkInvalidateMappedMemoryRanges(s.device, 1, &range);
                 }
-#endif
+                if (ringed) {
+                    s.readback_latest = s.readback_recorded;
+                } else {
+                    s.frame_rgba.resize(static_cast<std::size_t>(s.readback_capacity));
+                    std::memcpy(s.frame_rgba.data(), mapped, s.frame_rgba.size());
+                    vkUnmapMemory(s.device, s.readback_memory);
+                }
+                collect_reflection_source(s);
+#else
+            if (vkMapMemory(s.device, s.readback_memory, 0, s.readback_capacity, 0, &mapped) ==
+                VK_SUCCESS) {
                 s.frame_rgba.resize(static_cast<std::size_t>(s.readback_capacity));
                 std::memcpy(s.frame_rgba.data(), mapped, s.frame_rgba.size());
                 vkUnmapMemory(s.device, s.readback_memory);
+#endif
 #if defined(VCSNX)
-                if (present_phases_enabled()) {
-                    vcsnx::PresentPhaseSample &sample = present_phase_sample();
-                    sample.readback_ms = ms_since(readback_start);
-                    sample.record_ms = s.pending_cpu_record_us / 1000.0;
-                    std::array<std::uint64_t, 2> stamps{};
-                    if (s.timestamps_supported &&
-                        vkGetQueryPoolResults(s.device, s.timestamp_pool, 0u, 2u, sizeof(stamps), stamps.data(),
-                                              sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
-                        sample.gpu_ms = static_cast<double>(stamps[1] - stamps[0]) *
-                                        static_cast<double>(s.timestamp_period_ns) / 1'000'000.0;
-                }
+                collect_frame_diagnostics(s, readback_start);
 #endif
                 s.frame_valid = true;
                 ++s.report.game_frames;
                 s.report.game_frame_vblank = s.pending_vblank;
+#if defined(VCSNX)
+                s.report.game_frame_readback_bytes += static_cast<std::uint64_t>(s.readback_capacity);
+#else
                 s.report.game_frame_readback_bytes += s.frame_rgba.size();
+#endif
                 s.report.presented_framebuffer_target = s.pending_target_address;
                 produced_frame = true;
 
@@ -6743,7 +8381,11 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
                 // included, is finished.
                 if (s.timestamps_supported && VCS_ENV("PSPRECOMP_GE_GPU_TIMESTAMP_DIAG") != nullptr) {
                     std::array<std::uint64_t, 2> timestamps{};
+#if defined(VCSNX)
+                    if (vkGetQueryPoolResults(s.device, s.timestamp_pool, s.stamp_base, 2u,
+#else
                     if (vkGetQueryPoolResults(s.device, s.timestamp_pool, 0u, 2u,
+#endif
                                               sizeof(timestamps), timestamps.data(),
                                               sizeof(std::uint64_t),
                                               VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
@@ -6804,21 +8446,123 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
             }
         }
     }
+    return produced_frame;
+}
 
-    // Step 2: pick this vblank's frame -- the bucket with the most geometry,
-    // with hysteresis toward last frame's winner (see last_winner_address)
-    // -- and submit it, to be collected by the *next* call.
-    //
-    // Address-based selection and a scissor-height filter were both tried
-    // here and reverted. A full bucket dump (PSPRECOMP_GE_GPU_BUCKET_DIAG)
-    // confirmed plain vertex count reliably identifies the real scene
-    // (tens of thousands of vertices vs. a few hundred for every competing
-    // HUD-sized bucket) -- but with no memory between frames, two targets
-    // whose vertex counts happen to be close and fluctuate frame to frame
-    // made the pick flip between them, alternating two different renders
-    // and reading as flicker/corruption in motion even though any single
-    // captured frame looked correct.
-    if (s.frame_buckets.empty()) return produced_frame;
+#if defined(VCSNX)
+// VCSNX: whether this frame is presented in its own recording (spec 2026-10-15 §2.3): the backend owns the window and
+// VCSNX's loading screen is not up.
+static bool presents_in_frame(const VulkanGeState &s) noexcept {
+    return s.swapchain_migration_enabled && s.swapchain != VK_NULL_HANDLE && s.present_acquired != VK_NULL_HANDLE &&
+           !present_paused_state().load(std::memory_order_acquire);
+}
+// The final image, as the frame left it (TRANSFER_SRC after the reflection copy).
+static VkImage final_image(const VulkanGeState &s) noexcept {
+    return s.color_grading_enabled ? s.grading_image : (s.fxaa_enabled ? s.fxaa_image : s.color_image);
+}
+// The final image drawn into swapchain image `image` by `cmd`, framed as the readback path did, then back to
+// TRANSFER_SRC. Everything submitted before (the frame) is finished first.
+static void record_present_pass(VulkanGeState &s, VkCommandBuffer cmd, VkImage final_source, std::uint32_t image) noexcept {
+    transition_image(cmd, final_source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    VkClearValue clear{};
+    clear.color = VkClearColorValue{{0.0f, 0.0f, 0.0f, 1.0f}};
+    VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    begin.renderPass = s.present_render_pass;
+    begin.framebuffer = s.swapchain_framebuffers[image];
+    begin.renderArea.extent = s.swapchain_extent;
+    begin.clearValueCount = 1u;
+    begin.pClearValues = &clear;
+    vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
+    const DisplayConfiguration &display = vcs_configuration().display;
+    const PresentationRectangle rect = calculate_presentation_rectangle(
+        s.swapchain_extent.width, s.swapchain_extent.height, s.width, s.height, display.aspect_mode,
+        display.integer_scale);
+    VkViewport viewport{};
+    viewport.x = static_cast<float>(rect.x);
+    viewport.y = static_cast<float>(rect.y);
+    viewport.width = static_cast<float>(std::max(1, rect.width));
+    viewport.height = static_cast<float>(std::max(1, rect.height));
+    viewport.maxDepth = 1.0f;
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    const VkRect2D scissor{{0, 0}, s.swapchain_extent};
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s.present_pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s.present_pipeline_layout, 0, 1,
+                            &s.present_descriptor_set, 0, nullptr);
+    const PresentPush push = present_push();
+    vkCmdPushConstants(cmd, s.present_pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(push), &push);
+    vkCmdDraw(cmd, 3u, 1u, 0u, 0u);
+    vkCmdEndRenderPass(cmd);
+    transition_image(cmd, final_source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                     VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT);
+}
+// How long a frame waits for a swapchain image: the Switch has 3 (on screen, queued, this one), so one is normally
+// free at once; after this the frame is not shown and the screen keeps the previous one.
+constexpr std::uint64_t kPresentImageWaitNs = 20'000'000ull;
+// The frame just submitted in this slot, drawn into a swapchain image by the slot's small command buffer queued right
+// after it, then presented (spec 2026-10-15 §2.3; final review: the image is held only from here to the screen).
+static void present_submitted_frame(VulkanGeState &s) noexcept {
+    s.pending_presented = false;
+    if (!std::exchange(s.pending_present_wanted, false) || !presents_in_frame(s) || s.present_cb == VK_NULL_HANDLE) return;
+    if (s.swapchain_needs_recreate && !recreate_present_swapchain(s)) return;
+    if (vkWaitForFences(s.device, 1, &s.present_cb_fence, VK_TRUE, 0u) != VK_SUCCESS) return;  // its last one still runs
+    std::uint32_t image = 0u;
+    const VkResult acquired =
+        vkAcquireNextImageKHR(s.device, s.swapchain, kPresentImageWaitNs, s.present_acquired, VK_NULL_HANDLE, &image);
+    if (acquired == VK_ERROR_OUT_OF_DATE_KHR || acquired == VK_SUBOPTIMAL_KHR) s.swapchain_needs_recreate = true;
+    if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) return;
+    vkResetCommandBuffer(s.present_cb, 0);
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    bool recorded = vkBeginCommandBuffer(s.present_cb, &begin) == VK_SUCCESS;
+    if (recorded) {
+        record_present_pass(s, s.present_cb, final_image(s), image);
+        recorded = vkEndCommandBuffer(s.present_cb) == VK_SUCCESS;
+    }
+    const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.waitSemaphoreCount = 1u;
+    submit.pWaitSemaphores = &s.present_acquired;
+    submit.pWaitDstStageMask = &wait_stage;
+    submit.commandBufferCount = 1u;
+    submit.pCommandBuffers = &s.present_cb;
+    submit.signalSemaphoreCount = 1u;
+    submit.pSignalSemaphores = &s.present_frame_done[image];
+    if (recorded) vkResetFences(s.device, 1, &s.present_cb_fence);
+    if (!recorded || vkQueueSubmit(s.graphics_queue, 1, &submit, s.present_cb_fence) != VK_SUCCESS) {
+        s.swapchain_needs_recreate = true;  // the acquired image and its semaphore are never used: start again
+        return;
+    }
+    VkPresentInfoKHR present_info{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    present_info.waitSemaphoreCount = 1u;
+    present_info.pWaitSemaphores = &s.present_frame_done[image];
+    present_info.swapchainCount = 1u;
+    present_info.pSwapchains = &s.swapchain;
+    present_info.pImageIndices = &image;
+    const VkResult presented = vkQueuePresentKHR(s.graphics_queue, &present_info);
+    if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR) s.swapchain_needs_recreate = true;
+    s.pending_presented = true;
+}
+#endif
+
+// Step 2: pick this vblank's frame -- the bucket with the most geometry,
+// with hysteresis toward last frame's winner (see last_winner_address)
+// -- and submit it, to be collected by the *next* call.
+//
+// Address-based selection and a scissor-height filter were both tried
+// here and reverted. A full bucket dump (PSPRECOMP_GE_GPU_BUCKET_DIAG)
+// confirmed plain vertex count reliably identifies the real scene
+// (tens of thousands of vertices vs. a few hundred for every competing
+// HUD-sized bucket) -- but with no memory between frames, two targets
+// whose vertex counts happen to be close and fluctuate frame to frame
+// made the pick flip between them, alternating two different renders
+// and reading as flicker/corruption in motion even though any single
+// captured frame looked correct.
+static void record_and_submit_frame(VulkanGeState &s, std::uint64_t vblank, bool produced_frame) noexcept {
+    if (s.frame_buckets.empty()) return;
 
     // Total geometry a bucket contributed, screen-space and
     // hardware-transform combined -- a bucket whose scene is drawn entirely
@@ -6916,13 +8660,13 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
     if (winner == nullptr || (winner->batches.empty() && winner->hw_batches.empty())) {
         clear_frame_buckets(s);
         s.cloud_cameras.clear();
-        return produced_frame;
+        return;
     }
 #if defined(VCSNX)
     if (composition_without_source) {
         clear_frame_buckets(s);
         s.cloud_cameras.clear();
-        return produced_frame;
+        return;
     }
     // VCSNX: a bucket holding nothing but clear-mode draws is a bare VRAM clear. Before the loading
     // screen the game clears the display buffer (green, RGB565) and draws the screen a vblank later,
@@ -6932,7 +8676,7 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
                     [](const Batch &batch) { return batch.clear_mode; })) {
         clear_frame_buckets(s);
         s.cloud_cameras.clear();
-        return produced_frame;
+        return;
     }
 #endif
     s.last_winner_address = winner->address;
@@ -6963,14 +8707,14 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
             s.report.message = "vertex buffer growth failed; reverted to software GE";
             clear_frame_buckets(s);
         s.cloud_cameras.clear();
-            return produced_frame;
+            return;
         }
         s.vertex_capacity = capacity;
         s.report.upload_capacity_bytes = capacity;
         ++s.report.game_vertex_overflows;
         clear_frame_buckets(s);
         s.cloud_cameras.clear();
-        return produced_frame;
+        return;
     }
 
     std::memcpy(s.vertex_mapped, winner->vertices.data(), static_cast<std::size_t>(needed));
@@ -7015,13 +8759,30 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
     if (vkBeginCommandBuffer(s.command_buffer, &begin) != VK_SUCCESS) {
         clear_frame_buckets(s);
         s.cloud_cameras.clear();
-        return produced_frame;
+        return;
     }
+#if defined(VCSNX)
+    // The frame in flight may still use the same images (VulkanGeState::FrameSlot): this one starts once everything
+    // submitted before it is done with them.
+    if (s.overlap) {
+        VkMemoryBarrier all{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        all.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        all.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        vkCmdPipelineBarrier(s.command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0, 1, &all, 0, nullptr, 0, nullptr);
+    }
+#endif
 
     if (s.timestamps_supported) {
+#if defined(VCSNX)
+        vkCmdResetQueryPool(s.command_buffer, s.timestamp_pool, s.stamp_base, kFrameStamps);
+        vkCmdWriteTimestamp(s.command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.timestamp_pool,
+                            s.stamp_base + vcsnx::kStampBegin);
+#else
         vkCmdResetQueryPool(s.command_buffer, s.timestamp_pool, 0u, 2u);
         vkCmdWriteTimestamp(s.command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.timestamp_pool,
                             0u);
+#endif
     }
 
     // Volumetric clouds: the march/temporal-resolve passes are independent
@@ -7067,6 +8828,10 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
     render_begin.renderArea.extent = {s.width, s.height};
     render_begin.clearValueCount = static_cast<std::uint32_t>(clears.size());
     render_begin.pClearValues = clears.data();
+#if defined(VCSNX)
+    stamp_gpu(s, s.command_buffer, vcsnx::kStampClouds);
+    begin_draw_profile(s, vblank);
+#endif
     vkCmdBeginRenderPass(s.command_buffer, &render_begin, VK_SUBPASS_CONTENTS_INLINE);
 
     VkViewport viewport{};
@@ -7152,9 +8917,18 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
         vkCmdPushConstants(s.command_buffer, s.hw_pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
                            sizeof(batch.constants), sizeof(batch.framebuffer_format), &batch.framebuffer_format);
 #endif
+#if defined(VCSNX)
+        const std::array<VkDescriptorSet, 2> sets{batch.descriptor, s.check_set};
+        vkCmdBindDescriptorSets(s.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, s.hw_pipeline_layout, 0,
+                                s.discard_check ? 2u : 1u, sets.data(), 0, nullptr);
+#else
         vkCmdBindDescriptorSets(s.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 s.hw_pipeline_layout, 0, 1, &batch.descriptor, 0, nullptr);
+#endif
 
+#if defined(VCSNX)
+        begin_draw_query(s);
+#endif
         if (batch.index_count != 0u) {
             vkCmdBindIndexBuffer(s.command_buffer, s.hw_index_buffer, 0, VK_INDEX_TYPE_UINT32);
             vkCmdDrawIndexed(s.command_buffer, batch.index_count, 1u, batch.first_index,
@@ -7162,6 +8936,11 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
         } else {
             vkCmdDraw(s.command_buffer, batch.vertex_count, 1u, batch.first_vertex, 0u);
         }
+#if defined(VCSNX)
+        note_draw(s, 'H', batch.index_count != 0u ? batch.index_count : batch.vertex_count, batch.pipeline,
+                  batch.descriptor, batch.scissor, batch.packed_0115,
+                  batch.packed_0115 && (batch.constants.draw_control[0] & 1u) != 0u);
+#endif
     };
     std::size_t next_hw_batch = 0u;
     // Draws every hardware batch submitted before `sequence`; true when it drew any, so the caller
@@ -7218,7 +8997,13 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
                 vkCmdBindPipeline(s.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, s.sky_pipeline);
                 vkCmdPushConstants(s.command_buffer, s.sky_pipeline_layout,
                                    VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(sky_push), sky_push.data());
+#if defined(VCSNX)
+                begin_draw_query(s);
+#endif
                 vkCmdDraw(s.command_buffer, 3u, 1u, 0u, 0u);
+#if defined(VCSNX)
+                note_draw(s, 'K', 3u, VK_NULL_HANDLE, VK_NULL_HANDLE, {0, 0, 479, 271});
+#endif
                 bound = VK_NULL_HANDLE;
             }
         }
@@ -7241,7 +9026,13 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
             vkCmdBindDescriptorSets(s.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     s.cloud_dual_pipeline_layout, 0, 1, &s.cloud_set_composite, 0,
                                     nullptr);
+#if defined(VCSNX)
+            begin_draw_query(s);
+#endif
             vkCmdDraw(s.command_buffer, 3u, 1u, 0u, 0u);
+#if defined(VCSNX)
+            note_draw(s, 'C', 3u, VK_NULL_HANDLE, VK_NULL_HANDLE, {0, 0, 479, 271});
+#endif
             // Every piece of bound state below is pipeline-layout-specific
             // (cloud draws use their own descriptor set layout, distinct
             // from the GE pipeline layout) or was simply overwritten above
@@ -7285,14 +9076,40 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(push), &push);
 
+#if defined(VCSNX)
+        const std::array<VkDescriptorSet, 2> sets{batch.descriptor, s.check_set};
+        vkCmdBindDescriptorSets(s.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, s.pipeline_layout, 0,
+                                s.discard_check ? 2u : 1u, sets.data(), 0, nullptr);
+#else
         vkCmdBindDescriptorSets(s.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 s.pipeline_layout, 0, 1, &batch.descriptor, 0, nullptr);
+#endif
+#if defined(VCSNX)
+        begin_draw_query(s);
+#endif
         vkCmdDraw(s.command_buffer, batch.vertex_count, 1u, batch.first_vertex, 0u);
+#if defined(VCSNX)
+        note_draw(s, 'S', batch.vertex_count, batch.pipeline, batch.descriptor, batch.scissor);
+#endif
     }
 
     draw_pending_hw_batches(std::numeric_limits<std::uint32_t>::max());
     vkCmdEndRenderPass(s.command_buffer);
+#if defined(VCSNX)
+    end_draw_profile();
+    if (s.discard_check) {
+        VkMemoryBarrier to_host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        to_host.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(s.command_buffer, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                             1u, &to_host, 0u, nullptr, 0u, nullptr);
+    }
+#endif
 
+#if defined(VCSNX)
+    stamp_gpu(s, s.command_buffer, vcsnx::kStampScene);
+    const bool compare_frame = s.compare_left > 0u && !s.compare_pending && s.compare_countdown++ % 30u == 0u;
+#endif
     // Experimental bloom: one fullscreen pass reading the frame just
     // rendered (world + HUD, screen-space, already composited) and writing
     // a same-size bright-pass/blur image, read back separately and additive-
@@ -7306,8 +9123,8 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
         // declared finalLayout); make it shader-readable for this pass, then
         // put it back before the existing readback copy relies on it again.
         transition_image(s.command_buffer, s.color_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
-                         VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kAfterAttachmentAccess,
+                         VK_ACCESS_SHADER_READ_BIT, kAfterAttachmentStages,
                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
 
         VkClearValue bloom_clear{};
@@ -7323,6 +9140,13 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
         bloom_begin.renderArea.extent = {glow_width, glow_height};
         bloom_begin.clearValueCount = 1u;
         bloom_begin.pClearValues = &bloom_clear;
+#if defined(VCSNX)
+        stamp_gpu(s, s.command_buffer, vcsnx::kStampGlowStart);
+        if (s.glow_separable) {
+            record_glow_passes(s);
+            if (compare_frame) record_glow_compare(s);
+        } else {
+#endif
         vkCmdBeginRenderPass(s.command_buffer, &bloom_begin, VK_SUBPASS_CONTENTS_INLINE);
 
         VkViewport bloom_viewport{};
@@ -7348,6 +9172,8 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
         vkCmdEndRenderPass(s.command_buffer);
 
 #if defined(VCSNX)
+        }
+        stamp_gpu(s, s.command_buffer, vcsnx::kStampGlowEnd);
         // The glow (left SHADER_READ_ONLY by its pass) is written before the add pass samples it; color_image
         // goes from being sampled to being the add pass's attachment, which leaves it TRANSFER_SRC_OPTIMAL again.
         transition_image(s.command_buffer, s.bloom_image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -7362,6 +9188,7 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
         add_begin.renderPass = s.bloom_add_render_pass;
         add_begin.framebuffer = s.bloom_add_framebuffer;
         add_begin.renderArea.extent = {s.width, s.height};
+        stamp_gpu(s, s.command_buffer, vcsnx::kStampAddStart);
         vkCmdBeginRenderPass(s.command_buffer, &add_begin, VK_SUBPASS_CONTENTS_INLINE);
         VkViewport add_viewport{};
         add_viewport.width = static_cast<float>(s.width);
@@ -7390,6 +9217,13 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
 #endif
     }
 
+#if defined(VCSNX)
+    if (!s.bloom_enabled) {
+        for (const vcsnx::GpuStamp stamp : {vcsnx::kStampGlowStart, vcsnx::kStampGlowEnd, vcsnx::kStampAddStart})
+            stamp_gpu(s, s.command_buffer, stamp);
+    }
+    stamp_gpu(s, s.command_buffer, vcsnx::kStampBloom);
+#endif
     // FXAA: one fullscreen pass reading color_image (world + HUD, already
     // composited) and writing the anti-aliased result into fxaa_image. This
     // one, unlike bloom, becomes the actual frame everything downstream
@@ -7397,8 +9231,8 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
     // color_image itself is left untouched, only ever read from here.
     if (s.fxaa_enabled) {
         transition_image(s.command_buffer, s.color_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
-                         VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kAfterAttachmentAccess,
+                         VK_ACCESS_SHADER_READ_BIT, kAfterAttachmentStages,
                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
 
         if (s.smaa_ready) {
@@ -7418,6 +9252,11 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
                 smaa_begin.renderArea.extent = {s.width, s.height};
                 smaa_begin.clearValueCount = 1u;
                 smaa_begin.pClearValues = &smaa_clear;
+#if defined(VCSNX)
+                constexpr std::array<vcsnx::GpuStamp, 3> starts{vcsnx::kStampEdgeStart, vcsnx::kStampWeightsStart,
+                                                                vcsnx::kStampBlendStart};
+                stamp_gpu(s, s.command_buffer, starts[i]);
+#endif
                 vkCmdBeginRenderPass(s.command_buffer, &smaa_begin, VK_SUBPASS_CONTENTS_INLINE);
                 VkViewport smaa_viewport{};
                 smaa_viewport.width = static_cast<float>(s.width);
@@ -7433,6 +9272,9 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
                                    VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(metrics), metrics.data());
                 vkCmdDraw(s.command_buffer, 3u, 1u, 0u, 0u);
                 vkCmdEndRenderPass(s.command_buffer);
+#if defined(VCSNX)
+                if (i < 2u) stamp_gpu(s, s.command_buffer, i == 0u ? vcsnx::kStampEdgeEnd : vcsnx::kStampWeightsEnd);
+#endif
                 if (i < 2u) {
                     VkMemoryBarrier smaa_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
                     smaa_barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
@@ -7452,6 +9294,11 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
         fxaa_begin.renderArea.extent = {s.width, s.height};
         fxaa_begin.clearValueCount = 1u;
         fxaa_begin.pClearValues = &fxaa_clear;
+#if defined(VCSNX)
+        for (const vcsnx::GpuStamp stamp : {vcsnx::kStampEdgeStart, vcsnx::kStampEdgeEnd, vcsnx::kStampWeightsStart,
+                                            vcsnx::kStampWeightsEnd, vcsnx::kStampBlendStart})
+            stamp_gpu(s, s.command_buffer, stamp);
+#endif
         vkCmdBeginRenderPass(s.command_buffer, &fxaa_begin, VK_SUBPASS_CONTENTS_INLINE);
 
         VkViewport fxaa_viewport{};
@@ -7473,9 +9320,24 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
         vkCmdDraw(s.command_buffer, 3u, 1u, 0u, 0u);
 
         vkCmdEndRenderPass(s.command_buffer);
+#if defined(VCSNX)
+        if (compare_frame) record_fxaa_compare(s);
+#endif
         }
     }
 
+#if defined(VCSNX)
+    if (compare_frame) {
+        s.compare_pending = true;
+        s.compare_vblank = vblank;
+    }
+    if (!s.fxaa_enabled) {
+        for (const vcsnx::GpuStamp stamp : {vcsnx::kStampEdgeStart, vcsnx::kStampEdgeEnd, vcsnx::kStampWeightsStart,
+                                            vcsnx::kStampWeightsEnd, vcsnx::kStampBlendStart})
+            stamp_gpu(s, s.command_buffer, stamp);
+    }
+    stamp_gpu(s, s.command_buffer, vcsnx::kStampAntialias);
+#endif
     // Color grading: one more fullscreen pass, reading whichever image is
     // "current" (fxaa_image if FXAA ran, else color_image) and writing
     // grading_image -- the last stop before this frame becomes the CPU
@@ -7483,8 +9345,8 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
     if (s.color_grading_enabled) {
         const VkImage grading_source = s.fxaa_enabled ? s.fxaa_image : s.color_image;
         transition_image(s.command_buffer, grading_source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
-                         VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kAfterAttachmentAccess,
+                         VK_ACCESS_SHADER_READ_BIT, kAfterAttachmentStages,
                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
 
         VkClearValue grading_clear{};
@@ -7495,6 +9357,9 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
         grading_begin.renderArea.extent = {s.width, s.height};
         grading_begin.clearValueCount = 1u;
         grading_begin.pClearValues = &grading_clear;
+#if defined(VCSNX)
+        stamp_gpu(s, s.command_buffer, vcsnx::kStampGradeStart);
+#endif
         vkCmdBeginRenderPass(s.command_buffer, &grading_begin, VK_SUBPASS_CONTENTS_INLINE);
 
         VkViewport grading_viewport{};
@@ -7552,6 +9417,10 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
 
         vkCmdEndRenderPass(s.command_buffer);
     }
+#if defined(VCSNX)
+    if (!s.color_grading_enabled) stamp_gpu(s, s.command_buffer, vcsnx::kStampGradeStart);
+    stamp_gpu(s, s.command_buffer, vcsnx::kStampGrading);
+#endif
 
     VkBufferImageCopy region{};
     region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -7560,18 +9429,46 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
     const VkImage final_source = s.color_grading_enabled
         ? s.grading_image
         : (s.fxaa_enabled ? s.fxaa_image : s.color_image);
+#if defined(VCSNX)
+    // Presenting through Vulkan (spec 2026-10-15 §2.3): no copy of the frame to the CPU, only the reflections' small
+    // one; present_submitted_frame() draws it into a swapchain image right after the submit.
+    if (s.swapchain_migration_enabled && s.swapchain != VK_NULL_HANDLE) {
+        s.readback_recorded = -1;
+        record_reflection_source(s, final_source);
+    } else {
+    VkBuffer readback_target = s.readback_buffer;
+    if (s.readback_ring) {
+        std::array<int, vcsnx::kReadbackSlots> leases{};
+        for (std::size_t i = 0; i < leases.size(); ++i)
+            leases[i] = readback_leases()[i].load(std::memory_order_acquire);
+        // The frame still on the GPU (in the parked slot while this one is recorded) keeps its slot.
+        const int busy = s.parked_slot.submission_pending ? s.parked_slot.readback_recorded : -1;
+        s.readback_recorded = vcsnx::pick_readback_slot(s.readback_latest, busy, leases);
+        readback_target = s.readback_slots[static_cast<std::size_t>(s.readback_recorded)].buffer;
+    }
+    vkCmdCopyImageToBuffer(s.command_buffer, final_source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           readback_target, 1, &region);
+    record_reflection_source(s, final_source);
+    }
+#else
     vkCmdCopyImageToBuffer(s.command_buffer, final_source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            s.readback_buffer, 1, &region);
+#endif
 
     if (s.timestamps_supported) {
+#if defined(VCSNX)
+        vkCmdWriteTimestamp(s.command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                            s.timestamp_pool, s.stamp_base + vcsnx::kStampEnd);
+#else
         vkCmdWriteTimestamp(s.command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                             s.timestamp_pool, 1u);
+#endif
     }
 
     if (vkEndCommandBuffer(s.command_buffer) != VK_SUCCESS) {
         clear_frame_buckets(s);
         s.cloud_cameras.clear();
-        return produced_frame;
+        return;
     }
 
     s.pending_cpu_record_us =
@@ -7582,18 +9479,31 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1u;
     submit.pCommandBuffers = &s.command_buffer;
-    VkPipelineStageFlags present_read_wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    std::array<VkSemaphore, 2> wait_semaphores{};
+    std::array<VkPipelineStageFlags, 2> wait_stages{};
+    std::uint32_t waits = 0u;
     if (s.present_just_ran) {
-        submit.waitSemaphoreCount = 1u;
-        submit.pWaitSemaphores = &s.present_color_read_done;
-        submit.pWaitDstStageMask = &present_read_wait_stage;
+        wait_semaphores[waits] = s.present_color_read_done;
+        wait_stages[waits++] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         s.present_just_ran = false;
     }
+    submit.waitSemaphoreCount = waits;
+    submit.pWaitSemaphores = wait_semaphores.data();
+    submit.pWaitDstStageMask = wait_stages.data();
     flush_uploads(s);  // this frame's new textures must be on the queue ahead of its draws
     vkResetFences(s.device, 1, &s.fence);
-    if (vkQueueSubmit(s.graphics_queue, 1, &submit, s.fence) == VK_SUCCESS) {
+    const bool submitted = vkQueueSubmit(s.graphics_queue, 1, &submit, s.fence) == VK_SUCCESS;
+#if defined(VCSNX)
+    s.pending_present_wanted = submitted && presents_in_frame(s);  // present_submitted_frame() takes it from here
+#endif
+    if (submitted) {
 #if defined(VCSNX)
         frame_submit_time() = std::chrono::steady_clock::now();
+        if (present_phases_enabled()) {
+            gpu_frame_in_flight() = {};
+            gpu_frame_in_flight().submit_ns = steady_ns();
+            s.upload_pair = std::exchange(uploads_stamped(), -1);
+        }
 #endif
         ++s.report.perf_queue_submit_calls;
         s.submission_pending = true;
@@ -7603,22 +9513,73 @@ static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
 
     clear_frame_buckets(s);
     s.cloud_cameras.clear();
+}
+
+#if defined(VCSNX)
+// VCSNX: whether this vblank's frame can be recorded while the GPU still draws the one in flight (VulkanGeState::
+// FrameSlot). Not without drawing (finish_color_frame_impl then only collects) or with clouds (their uniforms and
+// descriptors are rewritten each frame). With the native swapchain each frame presents in its own recording.
+static bool can_overlap(const VulkanGeState &s, const decltype(VulkanGeState::frame_buckets) &buckets,
+                        const decltype(VulkanGeState::cloud_cameras) &cloud_cameras) noexcept {
+    return s.overlap && frame_has_drawing(buckets) && cloud_cameras.empty();
+}
+// VCSNX: records and submits this vblank's frame into the parked slot, which is free (its frame was collected). The
+// frame in flight stays the current one, to be collected; true when a frame was submitted, which becomes the frame in
+// flight once that one is collected (swap_frame_slot).
+static bool record_in_parked_slot(VulkanGeState &s, std::uint64_t vblank) noexcept {
+    swap_frame_slot(s);
+    record_and_submit_frame(s, vblank, false);
+    present_submitted_frame(s);
+    const bool submitted = s.submission_pending;
+    swap_frame_slot(s);
+    return submitted;
+}
+#endif
+
+static bool finish_color_frame_impl(std::uint64_t vblank) noexcept {
+    VulkanGeState &s = state();
+    if (!s.enabled) return false;
+#if defined(VCSNX)
+    present_frame_deferred() = false;
+    // VCSNX_DEBUG_DEFER_ALWAYS=1 treats the previous frame as unfinished, so a fast GPU (the Mac) still
+    // exercises the deferred path.
+    static const bool defer_always = std::getenv("VCSNX_DEBUG_DEFER_ALWAYS") != nullptr;
+    if (defer_enabled() &&
+        vcsnx::defer_previous_frame(s.submission_pending, frame_has_drawing(s),
+                                    !defer_always && s.submission_pending &&
+                                        vkGetFenceStatus(s.device, s.fence) == VK_SUCCESS)) {
+        present_frame_deferred() = true;  // collected on a later vblank; the window keeps its picture
+        return false;
+    }
+#endif
+
+    // Texture LRU epoch for this frame's worth of accumulated draws (see
+    // upload_decoded_texture()'s eviction loop). vblank is already a
+    // monotonically increasing per-frame counter, so it doubles as the
+    // epoch directly -- no separate counter needed.
+    s.frame_epoch = vblank;
+    s.swapchain_presented_this_call = false;
+#if defined(VCSNX)
+    if (can_overlap(s, s.frame_buckets, s.cloud_cameras)) {
+        const bool submitted = record_in_parked_slot(s, vblank);
+        const bool produced = collect_in_flight_frame(s);
+        if (submitted) swap_frame_slot(s);
+        return produced;
+    }
+#endif
+    const bool produced_frame = collect_in_flight_frame(s);
+    record_and_submit_frame(s, vblank, produced_frame);
+#if defined(VCSNX)
+    present_submitted_frame(s);
+#endif
     return produced_frame;
 }
 
-bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
 #if defined(VCSNX)
-    const auto total_start = std::chrono::steady_clock::now();
-#endif
-    const bool produced = finish_color_frame_impl(vblank);
-    // The frame is submitted and its fence waited on: safe to swap textures now. Not when this vblank
-    // deferred the wait (VCSNX): the previous submission may still be reading them.
-#if defined(VCSNX)
+// VCSNX: what follows each finish: texture swaps (a frame still in flight keeps the old entries, texture_graveyard())
+// and the present phases.
+static void after_finish(std::chrono::steady_clock::time_point total_start) noexcept {
     if (state().enabled && !present_frame_deferred()) apply_texture_replacements(state());
-#else
-    if (state().enabled) apply_texture_replacements(state());
-#endif
-#if defined(VCSNX)
     if (present_phases_enabled()) {
         static vcsnx::PresentPhases phases;
         vcsnx::PresentPhaseSample &sample = present_phase_sample();
@@ -7630,12 +9591,203 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
             std::chrono::steady_clock::now().time_since_epoch()).count();
         if (const auto line = phases.take_report_if_due(now_ms)) std::fprintf(stderr, "%s\n", line->c_str());
     }
+}
+#endif
+
+bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
+#if defined(VCSNX)
+    const auto total_start = std::chrono::steady_clock::now();
+    const bool produced = finish_color_frame_impl(vblank);
+    after_finish(total_start);
+#else
+    const bool produced = finish_color_frame_impl(vblank);
+    // The frame is submitted and its fence waited on: safe to swap textures now.
+    if (state().enabled) apply_texture_replacements(state());
 #endif
     return produced;
 }
 
+#if defined(VCSNX)
+namespace {
+
+// VCSNX: the render thread. A handed-over frame is what the GE worker goes on filling for the next frame while this
+// one is finished: its buckets and its cloud cameras.
+struct HandedFrame {
+    std::uint64_t vblank{};
+    decltype(VulkanGeState::frame_buckets) buckets;
+    decltype(VulkanGeState::cloud_cameras) cloud_cameras;
+};
+
+struct RenderThread {
+    // How each handed-over frame was finished, every 10 s with VCSNX_PRESENT_PHASES=1: recorded while the GPU drew the
+    // one in flight, after waiting for it, without waiting (no drawing), and frames in flight collected while
+    // nothing was queued.
+    struct Counts {
+        unsigned long long overlapped{}, waited{}, unwaited{}, early{};
+        long long window_start_ms{-1};
+    } counts;
+    vcsnx::RenderQueue<HandedFrame> queue{2u};  // the frame with the game's drawing and the next vblank's
+    vcsnx::PinnedThread thread;
+    bool started{};
+    bool stopped{};  // shutdown_ge_gpu_backend(): frames are finished on the calling thread again
+    ~RenderThread() { queue.stop(); }  // before the thread member joins
+};
+
+RenderThread &render_thread() {
+    static RenderThread render;
+    return render;
+}
+
+bool render_thread_enabled() noexcept {
+    static const bool enabled = [] {
+        const char *text = std::getenv("VCSNX_RENDER_THREAD");
+        return text == nullptr || std::strcmp(text, "0") != 0;
+    }();
+    return enabled;
+}
+
+void render_thread_main() {
+    RenderThread &render = render_thread();
+    HandedFrame frame;
+    while (render.queue.pop(frame)) {
+        VulkanGeState &s = state();
+        bool produced = false;
+        // A frame that draws goes to the GPU before the one in flight is waited for (VulkanGeState::FrameSlot): under
+        // the lock it is recorded and submitted into the parked slot, the wait for the frame in flight happens
+        // without it, and that frame is collected under it again. The handed-over frame belongs to this thread, so it
+        // is looked at without the lock.
+        if (s.enabled && can_overlap(s, frame.buckets, frame.cloud_cameras)) {
+            const auto total_start = std::chrono::steady_clock::now();
+            bool submitted = false;
+            {
+                std::lock_guard<std::recursive_mutex> guard(backend_mutex());
+                if (s.enabled) {
+                    std::swap(s.frame_buckets, frame.buckets);
+                    std::swap(s.cloud_cameras, frame.cloud_cameras);
+                    present_frame_deferred() = false;
+                    s.frame_epoch = frame.vblank;
+                    s.swapchain_presented_this_call = false;
+                    submitted = record_in_parked_slot(s, frame.vblank);
+                    std::swap(s.frame_buckets, frame.buckets);
+                    std::swap(s.cloud_cameras, frame.cloud_cameras);
+                    if (!frame.buckets.empty())
+                        s.bucket_recycler.recycle(frame.buckets, &empty_frame_bucket, &frame_bucket_bytes);
+                }
+            }
+            if (s.enabled && s.submission_pending) wait_for_frame_fence(s);
+            {
+                std::lock_guard<std::recursive_mutex> guard(backend_mutex());
+                if (s.enabled) {
+                    produced = collect_in_flight_frame(s);
+                    if (submitted) swap_frame_slot(s);
+                    after_finish(total_start);
+                }
+            }
+            ++render.counts.overlapped;
+        } else {
+            // The GPU's previous frame is waited for without the backend's lock, which the GE worker needs meanwhile
+            // for the next frame's draws; finish_color_frame_impl then finds it done. Only this thread submits frames
+            // and waits on s.fence once it runs. Not on a vblank without drawing (the game's composition of the frame
+            // it drew on the previous one) when frames overlap: finish_color_frame_impl collects the frame in flight
+            // if the GPU is done and defers it otherwise, so the next frame goes to the GPU behind it. Waiting there
+            // (Switch session I) kept the GPU idle while every next frame was recorded.
+            const bool drawing = frame_has_drawing(frame.buckets);
+            if (s.enabled && s.submission_pending && (drawing || !s.overlap)) {
+                wait_for_frame_fence(s);
+                ++render.counts.waited;
+            } else {
+                ++render.counts.unwaited;
+            }
+            std::lock_guard<std::recursive_mutex> guard(backend_mutex());
+            if (s.enabled) {
+                // The handed-over frame in place of what the GE worker has added since, which goes back after.
+                std::swap(s.frame_buckets, frame.buckets);
+                std::swap(s.cloud_cameras, frame.cloud_cameras);
+                produced = ge_gpu_backend_finish_color_frame(frame.vblank);
+                std::swap(s.frame_buckets, frame.buckets);
+                std::swap(s.cloud_cameras, frame.cloud_cameras);
+                // Whatever of the handed-over frame was not cleared is not carried into the next one.
+                if (!frame.buckets.empty()) s.bucket_recycler.recycle(frame.buckets, &empty_frame_bucket, &frame_bucket_bytes);
+            }
+        }
+        // With nothing queued, a deferred frame in flight is collected as soon as the GPU is done with it, so the
+        // window does not wait for the next frame to show it.
+        while (s.enabled && s.overlap && s.submission_pending && render.queue.nothing_queued()) {
+            if (vkWaitForFences(s.device, 1, &s.fence, VK_TRUE, 2'000'000ull) != VK_SUCCESS) continue;
+            std::lock_guard<std::recursive_mutex> guard(backend_mutex());
+            if (s.enabled && s.submission_pending) {
+                const auto total_start = std::chrono::steady_clock::now();
+                present_frame_deferred() = false;
+                produced = collect_in_flight_frame(s) || produced;
+                after_finish(total_start);
+                ++render.counts.early;
+            }
+            break;
+        }
+        if (produced) render.queue.note_produced();
+        render.queue.done();
+        frame = HandedFrame{};
+        if (present_phases_enabled()) {
+            const long long now_ms = steady_ns() / 1'000'000;
+            if (render.counts.window_start_ms < 0) render.counts.window_start_ms = now_ms;
+            if (now_ms - render.counts.window_start_ms >= 10'000) {
+                std::fprintf(stderr, "[render-thread] overlapped=%llu waited=%llu unwaited=%llu early=%llu\n",
+                             render.counts.overlapped, render.counts.waited, render.counts.unwaited, render.counts.early);
+                render.counts = {};
+                render.counts.window_start_ms = now_ms;
+            }
+        }
+    }
+}
+
+} // namespace
+
+// Before the backend's resources go: the render thread finishes what it holds and ends. Not under the backend's lock.
+void stop_render_thread() noexcept {
+    RenderThread &render = render_thread();
+    if (!render.started || render.stopped) return;
+    render.stopped = true;
+    render.queue.stop();
+    if (render.thread.joinable()) render.thread.join();
+}
+
+void ge_gpu_backend_wait_for_render_room() noexcept {
+    if (!render_thread_enabled()) return;
+    RenderThread &render = render_thread();
+    if (render.started && !render.stopped) render.queue.wait_for_room();
+}
+
+bool ge_gpu_backend_hand_over_frame(std::uint64_t vblank) noexcept {
+    if (!render_thread_enabled() || render_thread().stopped) return ge_gpu_backend_finish_color_frame(vblank);
+    VulkanGeState &s = state();
+    if (!s.enabled) return false;
+    RenderThread &render = render_thread();
+    if (!render.started) {
+        render.started = true;
+        render.thread = vcsnx::PinnedThread(vcsnx::ThreadRole::Render, 0u, std::size_t{2} << 20, &render_thread_main);
+        std::fprintf(stderr, "[render-thread] finishing frames on core 0 (VCSNX_RENDER_THREAD=0 turns it off)\n");
+    }
+    HandedFrame frame;
+    frame.vblank = vblank;
+    std::swap(frame.buckets, s.frame_buckets);
+    std::swap(frame.cloud_cameras, s.cloud_cameras);
+    // Full only if the caller did not wait for room: the render thread takes frames off the queue without the
+    // backend's lock, so waiting here under it cannot deadlock. Finishing here instead would race it on s.fence.
+    while (!render.queue.try_push(std::move(frame))) render.queue.wait_for_room();
+    return render.queue.take_produced();
+}
+#endif
+
 bool ge_gpu_backend_copy_game_frame_rgba(std::span<std::byte> destination) noexcept {
     const VulkanGeState &s = state();
+#if defined(VCSNX)
+    if (s.readback_ring) {
+        const std::span<const std::byte> frame = ge_gpu_backend_game_frame_rgba();
+        if (frame.empty() || destination.size() < frame.size()) return false;
+        std::memcpy(destination.data(), frame.data(), frame.size());
+        return true;
+    }
+#endif
     if (!s.frame_valid || destination.size() < s.frame_rgba.size()) return false;
     std::memcpy(destination.data(), s.frame_rgba.data(), s.frame_rgba.size());
     return true;
@@ -7653,7 +9805,13 @@ static bool present_software_frame(VulkanGeState &s, std::span<const std::byte> 
     if (width == 0u || height == 0u || rgba.size() < bytes) return false;
 
     // Everything below shares present_command_buffer / present_fence with the GPU-frame present.
+#if defined(VCSNX)
+    // VCSNX: this runs on the main thread under the backend's lock: never wait (final review, 2026-10-15); a frame that
+    // would have to is skipped, the screen keeps the previous one.
+    if (vkWaitForFences(s.device, 1, &s.present_fence, VK_TRUE, 0u) != VK_SUCCESS) return true;
+#else
     vkWaitForFences(s.device, 1, &s.present_fence, VK_TRUE, 5'000'000'000ull);
+#endif
 
     if (vkplat::surface_extent_can_change() && !s.swapchain_needs_recreate) {
         VkSurfaceCapabilitiesKHR surface_caps{};
@@ -7743,15 +9901,25 @@ static bool present_software_frame(VulkanGeState &s, std::span<const std::byte> 
     }
 
     std::uint32_t image_index = 0u;
-    const VkResult acquired = vkAcquireNextImageKHR(s.device, s.swapchain, 5'000'000'000ull,
+#if defined(VCSNX)
+    const std::uint64_t acquire_timeout = 0u;
+#else
+    const std::uint64_t acquire_timeout = 5'000'000'000ull;
+#endif
+    const VkResult acquired = vkAcquireNextImageKHR(s.device, s.swapchain, acquire_timeout,
                                                     s.present_image_acquired, VK_NULL_HANDLE,
                                                     &image_index);
     if (acquired == VK_ERROR_OUT_OF_DATE_KHR) {
         s.swapchain_needs_recreate = true;
         return true;  // the next frame recreates the swapchain; one skipped frame is invisible
     }
+#if defined(VCSNX)
+    if (acquired == VK_NOT_READY || acquired == VK_TIMEOUT) return true;  // no image free now: skip this one
+#endif
     if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) return false;
+#if !defined(VCSNX)
     vkResetFences(s.device, 1, &s.present_fence);
+#endif
 
     std::memcpy(s.sw_staging_mapped, rgba.data(), bytes);
     vkResetCommandBuffer(s.present_command_buffer, 0);
@@ -7800,6 +9968,11 @@ static bool present_software_frame(VulkanGeState &s, std::span<const std::byte> 
     vkCmdBindPipeline(s.present_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, s.present_pipeline);
     vkCmdBindDescriptorSets(s.present_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                             s.present_pipeline_layout, 0, 1, &s.sw_descriptor_set, 0, nullptr);
+#if defined(VCSNX)
+    const PresentPush whole{};  // frames the GPU did not draw are shown whole
+    vkCmdPushConstants(s.present_command_buffer, s.present_pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0u,
+                       sizeof(whole), &whole);
+#endif
     vkCmdDraw(s.present_command_buffer, 3u, 1u, 0u, 0u);
     vkCmdEndRenderPass(s.present_command_buffer);
     if (vkEndCommandBuffer(s.present_command_buffer) != VK_SUCCESS) return false;
@@ -7813,6 +9986,9 @@ static bool present_software_frame(VulkanGeState &s, std::span<const std::byte> 
     submit.pCommandBuffers = &s.present_command_buffer;
     submit.signalSemaphoreCount = 1u;
     submit.pSignalSemaphores = &s.present_render_finished;
+#if defined(VCSNX)
+    vkResetFences(s.device, 1, &s.present_fence);  // only now: a failure above leaves it signalled
+#endif
     if (vkQueueSubmit(s.graphics_queue, 1, &submit, s.present_fence) != VK_SUCCESS) return false;
     VkPresentInfoKHR present_info{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     present_info.waitSemaphoreCount = 1u;
@@ -7840,6 +10016,21 @@ bool ge_gpu_backend_present_rgba(std::span<const std::byte> rgba, std::uint32_t 
     if (!ge_gpu_backend_owns_window()) return false;
     return present_software_frame(s, rgba, width, height, aspect_locked);
 }
+
+#if defined(VCSNX)
+void ge_gpu_backend_release_native_window() noexcept {
+    VulkanGeState &s = state();
+    std::lock_guard<std::recursive_mutex> guard(backend_mutex());
+    if (s.enabled) release_native_window(s);
+}
+void ge_gpu_backend_set_present_source(float u, float v, float scale_u, float scale_v) noexcept {
+    std::lock_guard<std::mutex> lock(present_source_mutex());
+    present_source_state() = PresentPush{u, v, scale_u, scale_v};
+}
+void ge_gpu_backend_set_present_paused(bool paused) noexcept {
+    present_paused_state().store(paused, std::memory_order_release);
+}
+#endif
 
 bool ge_gpu_backend_presents_directly() noexcept {
     const VulkanGeState &s = state();
@@ -7878,11 +10069,42 @@ std::uint32_t ge_gpu_backend_last_winner_target() noexcept {
     return s.has_last_winner ? s.last_winner_address : 0u;
 }
 
+#if defined(VCSNX)
+GeGpuSmallFrame ge_gpu_backend_reflection_source() noexcept {
+    const VulkanGeState &s = state();
+    if (!s.small_valid || s.small_levels.empty()) return {};
+    const VulkanGeState::SmallLevel &last = s.small_levels.back();
+    return {std::span<const std::byte>(s.small_rgba.data(), s.small_rgba.size()), last.width, last.height};
+}
+#endif
+
 std::span<const std::byte> ge_gpu_backend_game_frame_rgba() noexcept {
     const VulkanGeState &s = state();
     if (!s.frame_valid) return {};
+#if defined(VCSNX)
+    if (s.readback_ring) {
+        if (s.readback_latest < 0) return {};
+        return std::span<const std::byte>(s.readback_slots[static_cast<std::size_t>(s.readback_latest)].mapped,
+                                          static_cast<std::size_t>(s.readback_capacity));
+    }
+#endif
     return std::span<const std::byte>(s.frame_rgba.data(), s.frame_rgba.size());
 }
+
+#if defined(VCSNX)
+GeGpuFrameLease ge_gpu_backend_lease_frame() noexcept {
+    VulkanGeState &s = state();
+    if (!s.frame_valid || !s.readback_ring || s.readback_latest < 0) return {};
+    readback_leases()[static_cast<std::size_t>(s.readback_latest)].fetch_add(1, std::memory_order_acq_rel);
+    return {s.readback_slots[static_cast<std::size_t>(s.readback_latest)].mapped,
+            static_cast<std::size_t>(s.readback_capacity), s.readback_latest};
+}
+
+void ge_gpu_backend_release_frame(int slot) noexcept {
+    if (slot >= 0 && slot < vcsnx::kReadbackSlots)
+        readback_leases()[static_cast<std::size_t>(slot)].fetch_sub(1, std::memory_order_acq_rel);
+}
+#endif
 
 bool ge_gpu_backend_copy_offscreen_rgba(std::span<std::byte> destination) noexcept {
     return ge_gpu_backend_copy_game_frame_rgba(destination);

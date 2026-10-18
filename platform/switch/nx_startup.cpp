@@ -9,6 +9,7 @@
 #include "memory_usage.hpp"
 #include "memory_watch.hpp"
 #include "startup_rules.hpp"
+#include "thread_profiler.hpp"
 #include "vcs_bootstrap_paths.hpp"
 #include "vcsnx_platform.hpp"
 #if defined(VCSNX_GAME_MODULE)
@@ -159,6 +160,8 @@ struct StartupChecks {
         vcsnx::log_memory_layout();
 #if defined(VCSNX_GAME_MODULE)
         vcsnx::set_crash_log_context(data.c_str(), game_module_base, game_module_size); // vcsnx_crash.log
+        vcsnx::thread_profiler_set_context(data.c_str(), game_module_base, game_module_size); // VCSNX_PROFILE
+        vcsnx::thread_profiler_start();
         std::fprintf(stderr, "[vcsnx-module] vcs_game.so base=0x%llx size=%llu KiB\n",
                      static_cast<unsigned long long>(game_module_base), static_cast<unsigned long long>(game_module_size >> 10));
 #endif

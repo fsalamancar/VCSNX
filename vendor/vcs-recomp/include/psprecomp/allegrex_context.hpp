@@ -387,7 +387,8 @@ struct alignas(16) AllegrexContext {
         }
     }
 
-    void write_vfpu_vector_with_destination_prefix(const float *source, std::uint32_t vector_register,
+    // VCSNX (fps stage 3): inline; an out-of-line call in the Mac game-thread profile (2026-10-15).
+    PSPRECOMP_CONTEXT_FORCEINLINE void write_vfpu_vector_with_destination_prefix(const float *source, std::uint32_t vector_register,
                                                    std::uint32_t length) noexcept {
         float value[4]{};
         const std::uint32_t destination_prefix = vfpu_ctrl[2];
@@ -571,7 +572,8 @@ struct alignas(16) AllegrexContext {
         write_vfpu_vector_with_destination_prefix(result, destination_register, destination_length);
     }
 
-    void execute_vfpu_vx2i(std::uint32_t destination_register,
+    // VCSNX (fps stage 3): inline; an out-of-line call in the Mac game-thread profile (2026-10-15).
+    PSPRECOMP_CONTEXT_FORCEINLINE void execute_vfpu_vx2i(std::uint32_t destination_register,
                             std::uint32_t source_register,
                             std::uint32_t source_length,
                             std::uint32_t operation) noexcept {
@@ -766,7 +768,8 @@ struct alignas(16) AllegrexContext {
         return std::bit_cast<std::uint32_t>(selected);
     }
 
-    void execute_vfpu_cross_quat(std::uint32_t destination_register,
+    // VCSNX (fps stage 3): inline; an out-of-line call in the Mac game-thread profile (2026-10-15).
+    PSPRECOMP_CONTEXT_FORCEINLINE void execute_vfpu_cross_quat(std::uint32_t destination_register,
                                  std::uint32_t source_register, std::uint32_t target_register,
                                  std::uint32_t length) noexcept {
         if (length == 0u || length > 4u) return;
@@ -830,7 +833,8 @@ struct alignas(16) AllegrexContext {
         write_vfpu_vector_with_destination_prefix(result, destination_register, length);
     }
 
-    void execute_vfpu_vminmax(std::uint32_t destination_register,
+    // VCSNX (fps stage 3): inline; an out-of-line call in the Mac game-thread profile (2026-10-15).
+    PSPRECOMP_CONTEXT_FORCEINLINE void execute_vfpu_vminmax(std::uint32_t destination_register,
                               std::uint32_t source_register, std::uint32_t target_register,
                               std::uint32_t length, bool maximum) noexcept {
         if (length == 0u || length > 4u) return;
@@ -864,7 +868,8 @@ struct alignas(16) AllegrexContext {
         write_vfpu_vector_with_destination_prefix(result, destination_register, length);
     }
 
-    void execute_vfpu_compare3(std::uint32_t destination_register,
+    // VCSNX (fps stage 3): inline; an out-of-line call in the Mac game-thread profile (2026-10-15).
+    PSPRECOMP_CONTEXT_FORCEINLINE void execute_vfpu_compare3(std::uint32_t destination_register,
                                std::uint32_t source_register, std::uint32_t target_register,
                                std::uint32_t length, std::uint32_t operation) noexcept {
         if (length == 0u || length > 4u || operation < 5u || operation > 7u) return;

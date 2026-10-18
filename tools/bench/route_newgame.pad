@@ -1,0 +1,18 @@
+# Mac bench route for the fps stage 3 comparisons and measurements (plan 2026-10-15-fast-codegen.md): boot, skip the
+# intro, start a new game and let its opening scene run. Fixed waits after the boot's loading screen, so a step that
+# does not take never leaves the script waiting. A is the PSP's cross (confirm), PLUS its START.
+wait-loading
+wait 10000
+tap PLUS
+wait 5000
+tap A
+wait 4000
+tap A
+wait 4000
+tap A
+wait 60000
+tap A
+wait 5000
+tap A
+wait 120000
+quit

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(VCSNX VERSION 0.3.0 LANGUAGES C CXX)
+project(VCSNX VERSION 0.4.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -12,6 +12,15 @@ set(VCSNX_PROFILE_DIR "${VCSNX_VENDOR_DIR}/profiles/vcs")
 set(VCSNX_PLATFORM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/platform/switch")
 set(VCSNX_GENERATED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/generated" CACHE PATH
     "Regenerated AOT units (tools/regen_generated.sh); never committed")
+
+# The vendor's production fast paths (fps stage 3, spec 2026-10-15-fast-codegen §2.4): configure with
+# -DPSPRECOMP_AOT_ASSUME_NO_WRITE_WATCH=ON -DPSPRECOMP_AOT_PRODUCTION_FASTPATHS=ON. The vendor build defines them for its
+# own targets; this does it for VCSNX's (the translated code and the host) too.
+foreach(vcsnx_aot_flag PSPRECOMP_AOT_ASSUME_NO_WRITE_WATCH PSPRECOMP_AOT_PRODUCTION_FASTPATHS)
+    if(${vcsnx_aot_flag})
+        add_compile_definitions(${vcsnx_aot_flag}=1)
+    endif()
+endforeach()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
     set(VCSNX_TARGET_SWITCH TRUE)
@@ -36,5 +45,6 @@ include(cmake/vcsnx_game.cmake)
 if(VCSNX_TARGET_SWITCH)
     include(cmake/vcsnx_switch.cmake)
     include(cmake/vcsnx_vkprobe.cmake)
+    include(cmake/vcsnx_vkpresent.cmake)
     include(cmake/vcsnx_modprobe.cmake)
 endif()

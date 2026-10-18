@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/fsalamancar/VCSNX/releases/download/v0.3.0/VCSNX-Builder-0.3.0.zip"><b>Builder (once)</b></a> ·
+  <a href="https://github.com/fsalamancar/VCSNX/releases/download/v0.4.0/VCSNX-Builder-0.4.0.zip"><b>Builder (once)</b></a> ·
   <a href="https://github.com/fsalamancar/VCSNX/releases/latest/download/vcsnx.nro"><b>vcsnx.nro (latest)</b></a> ·
   <a href="#install-step-by-step">Install</a> ·
   <a href="#controls">Controls</a> ·
@@ -34,7 +34,7 @@
 ## Install, step by step
 
 1. **Download the two parts:**
-   - **The Builder, once:** [`VCSNX-Builder-0.3.0.zip`](https://github.com/fsalamancar/VCSNX/releases/download/v0.3.0/VCSNX-Builder-0.3.0.zip). A release brings a new one only when its notes say so.
+   - **The Builder, once:** [`VCSNX-Builder-0.4.0.zip`](https://github.com/fsalamancar/VCSNX/releases/download/v0.4.0/VCSNX-Builder-0.4.0.zip). A release brings a new one only when its notes say so.
    - **The runtime, always the newest:** [`vcsnx.nro`](https://github.com/fsalamancar/VCSNX/releases/latest/download/vcsnx.nro). This link always gives the latest one; it is the
      part that gets the fixes.
 2. **Unzip the Builder** to a folder without accents, for example `C:\VCSNX-Builder` (right-click → *Extract
@@ -72,7 +72,7 @@ sdmc:/switch/vcsnx/
 **Updates:** only `vcsnx.nro` changes. Download it again from the same link ([`vcsnx.nro`](https://github.com/fsalamancar/VCSNX/releases/latest/download/vcsnx.nro)) and replace
 `sdmc:/switch/vcsnx/vcsnx.nro` on the SD card; the Builder and your `vcs_game.so` stay as they are. A release
 brings a new Builder only when VCSNX says that `vcs_game.so` must be made again or the Builder gains an option (0.3.0:
-the HD folder), and its notes say so. Your `vcs_game.so` keeps working either way unless VCSNX says otherwise.
+the HD folder) or `vcs_game.so` must be made again (0.4.0), and its notes say so. Your `vcs_game.so` keeps working either way unless VCSNX says otherwise.
 
 ### If something goes wrong
 
@@ -214,7 +214,7 @@ del juego se recompila para la Switch, en tu PC, con tu propia copia.</p>
 ### Instalación paso a paso
 
 1. **Baja las dos partes:**
-   - **El Builder, una sola vez:** [`VCSNX-Builder-0.3.0.zip`](https://github.com/fsalamancar/VCSNX/releases/download/v0.3.0/VCSNX-Builder-0.3.0.zip). Un release trae uno nuevo solo cuando sus notas lo dicen.
+   - **El Builder, una sola vez:** [`VCSNX-Builder-0.4.0.zip`](https://github.com/fsalamancar/VCSNX/releases/download/v0.4.0/VCSNX-Builder-0.4.0.zip). Un release trae uno nuevo solo cuando sus notas lo dicen.
    - **El runtime, siempre el más nuevo:** [`vcsnx.nro`](https://github.com/fsalamancar/VCSNX/releases/latest/download/vcsnx.nro). Este enlace entrega siempre el último; es la parte
      que recibe los arreglos.
 2. **Descomprime el Builder** en una carpeta sin acentos, por ejemplo `C:\VCSNX-Builder` (clic derecho →
@@ -240,7 +240,7 @@ del juego se recompila para la Switch, en tu PC, con tu propia copia.</p>
 **Actualizaciones:** solo cambia `vcsnx.nro`. Bájalo otra vez del mismo enlace ([`vcsnx.nro`](https://github.com/fsalamancar/VCSNX/releases/latest/download/vcsnx.nro)) y reemplaza
 `sdmc:/switch/vcsnx/vcsnx.nro` en la SD; el Builder y tu `vcs_game.so` se quedan como están. Un release trae un Builder
 nuevo solo cuando VCSNX dice que hay que crear `vcs_game.so` de nuevo o el Builder gana una opción (0.3.0: la carpeta
-HD), y sus notas lo dicen. Tu `vcs_game.so` sigue sirviendo salvo que VCSNX diga lo contrario.
+HD) o hay que crear `vcs_game.so` de nuevo (0.4.0), y sus notas lo dicen. Tu `vcs_game.so` sigue sirviendo salvo que VCSNX diga lo contrario.
 
 ### Si algo falla
 

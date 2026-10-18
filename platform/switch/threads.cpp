@@ -1,5 +1,6 @@
 #include "vcsnx_hooks.hpp"
 
+#include "thread_profiler.hpp"
 #include "trace_clock.hpp"
 
 #include <cstddef>
@@ -37,6 +38,7 @@ const char *role_name(ThreadRole role) noexcept {
     case ThreadRole::Guest: return "guest";
     case ThreadRole::RasterWorker: return "raster";
     case ThreadRole::GeWorker: return "ge-worker";
+    case ThreadRole::Render: return "render";
     }
     return "?";
 }
@@ -51,6 +53,8 @@ int core_for_thread(ThreadRole role, unsigned index) noexcept {
         return (index % 2u == 1u) ? 2 : 0;
     case ThreadRole::GeWorker:
         return 2;
+    case ThreadRole::Render:
+        return 0;  // beside the main thread, which sleeps most of the time
     }
     return 0;
 }
@@ -76,6 +80,7 @@ void pin_current_thread(ThreadRole role, unsigned index) noexcept {
 #if defined(__SWITCH__)
     const int core = core_for_thread(role, index);
     const Result result = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core);
+    thread_profiler_add_current(role_name(role));  // VCSNX_PROFILE (thread_profiler.hpp)
     s32 priority = -1;
     (void)svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
     // fprintf: no iostream locking from threads the guest may be waiting on.

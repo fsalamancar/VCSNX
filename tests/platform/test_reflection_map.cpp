@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -210,6 +211,28 @@ int main() {
              require(vcsnx::parse_car_reflection("0.08") == 0.08f, "the original");
              require(vcsnx::parse_car_reflection("abc") == 0.20f, "not a number");
              require(vcsnx::parse_car_reflection("1.5") == 1.0f, "above 1");
+         }},
+        {"samples per axis follow the source pixels a map pixel covers", [] {
+             // Mac 2026-10-14: 4 x 4 samples on the 320 x 180 source cost as much as on the full frame (compute, not
+             // cache); there a map pixel covers ~3.5 x 3.3 pixels already averaged on the GPU.
+             require(vcsnx::reflection_samples(0.5f, false) == 1, "under a pixel");
+             require(vcsnx::reflection_samples(3.0f, false) == 3, "one per pixel of the full frame");
+             require(vcsnx::reflection_samples(13.0f, false) == 4, "the full frame keeps four");
+             require(vcsnx::reflection_samples(2.0f, true) == 1, "two prefiltered pixels");
+             require(vcsnx::reflection_samples(3.6f, true) == 2, "the halved source");
+             require(vcsnx::reflection_samples(13.0f, true) == 4, "capped");
+         }},
+        {"the map's source is the frame halved on the GPU until it fits the cache", [] {
+             // Switch profile 2026-10-14: sampling the 1280 x 720 readback cost the GE worker ~2.5 ms a frame in
+             // cache misses (4.8% of its samples); 320 x 180 is 230 KB.
+             using Size = std::pair<std::uint32_t, std::uint32_t>;
+             require(vcsnx::reflection_source_levels(1280u, 720u) == std::vector<Size>{{640u, 360u}, {320u, 180u}},
+                     "1280 x 720");
+             require(vcsnx::reflection_source_levels(480u, 272u) == std::vector<Size>{{240u, 136u}}, "the PSP's");
+             require(vcsnx::reflection_source_levels(320u, 180u).empty(), "small already");
+             require(vcsnx::reflection_source_levels(1281u, 721u) == std::vector<Size>{{640u, 360u}, {320u, 180u}},
+                     "odd sizes round down");
+             require(vcsnx::reflection_source_levels(0u, 0u).empty(), "no frame");
          }},
     });
 }
